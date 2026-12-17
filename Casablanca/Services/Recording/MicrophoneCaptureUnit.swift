@@ -83,9 +83,9 @@ final class MicrophoneCaptureUnit: @unchecked Sendable {
         // Observer first: an engine stopped on purpose must not be "repaired".
         let observer = configurationObserver
         configurationObserver = nil
-        if engine.inputNode.numberOfInputs > 0 {
-            engine.inputNode.removeTap(onBus: 0)
-        }
+        // Unconditional: removing a tap that does not exist is a no-op, and a
+        // tap left behind would collide with the next `installTap`.
+        engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         isRunning = false
         lock.unlock()
@@ -117,9 +117,9 @@ final class MicrophoneCaptureUnit: @unchecked Sendable {
             return
         }
 #endif
-        if engine.inputNode.numberOfInputs > 0 {
-            engine.inputNode.removeTap(onBus: 0)
-        }
+        // Unconditional, so no tap can survive into `configureInput()`'s
+        // `installTap`; removing a tap that does not exist is a no-op.
+        engine.inputNode.removeTap(onBus: 0)
 
         engine.stop()
         isRunning = false
@@ -215,6 +215,22 @@ final class MicrophoneCaptureUnit: @unchecked Sendable {
         }
 
         let inputFormat = engine.inputNode.inputFormat(forBus: 0)
+        // During a Bluetooth profile switch, an unplug or right after wake the
+        // input can report 0 Hz or no channels. `connect` / `installTap` raise
+        // an Objective-C exception on such a format, which Swift cannot catch,
+        // so refuse it before touching the graph and let the caller retry.
+        guard Self.isUsableInputFormat(
+            sampleRate: inputFormat.sampleRate,
+            channelCount: inputFormat.channelCount
+        ) else {
+            throw RecordingError.systemAudioCaptureFailed(
+                """
+                The microphone reported an unusable audio format \
+                (\(inputFormat.sampleRate) Hz, \(inputFormat.channelCount) ch).
+                """
+            )
+        }
+
         engine.disconnectNodeOutput(engine.inputNode)
         engine.disconnectNodeInput(sinkNode)
         engine.connect(engine.inputNode, to: sinkNode, format: inputFormat)
@@ -231,6 +247,12 @@ final class MicrophoneCaptureUnit: @unchecked Sendable {
                 self?.onBuffer(copiedBuffer)
             }
         }
+    }
+
+    /// Whether an input format can be handed to `connect` / `installTap`
+    /// without AVFoundation raising. `sampleRate > 0` also rejects NaN.
+    static func isUsableInputFormat(sampleRate: Double, channelCount: AVAudioChannelCount) -> Bool {
+        sampleRate > 0 && channelCount > 0
     }
 
     private static func setInputDevice(_ deviceID: AudioDeviceID, on inputNode: AVAudioInputNode) throws {
