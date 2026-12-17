@@ -299,6 +299,37 @@ final class TranscriptionQueueTests: XCTestCase {
         XCTAssertNil(service.error(for: failing.id))
     }
 
+    // MARK: - Live state of a new run
+
+    /// The view reads the live segments, progress and status as soon as the
+    /// service names its meeting, so a run starts with none of the previous
+    /// run's: not only once its own decode begins.
+    func testAnAdmittedRunStartsWithoutThePreviousRunsLiveState() async throws {
+        let context = try makeInMemoryModelContext()
+        let previous = try makeMeeting(titled: "Previous", in: context)
+        let next = try makeMeeting(titled: "Next", in: context)
+        let service = makeService()
+        service.pipelineOverrideForTesting = makeFakePipeline()
+        service.transcribeOverrideForTesting = { [unowned service] _, _ in
+            // What a finished decode leaves behind.
+            service.progress = 1
+            service.statusMessage = "Transcription complete"
+            service.currentSegments = [TranscriptSegment(startTime: 0, endTime: 1, text: "old words")]
+            return makeResult(text: "hello")
+        }
+        start(service, previous, context)
+        await service.waitForBackgroundWorkForTesting()
+        XCTAssertEqual(service.progress, 1, "precondition: the previous run's state is still there")
+
+        start(service, next, context)
+
+        XCTAssertEqual(service.transcribingMeetingID, next.id)
+        XCTAssertEqual(service.progress, 0)
+        XCTAssertEqual(service.statusMessage, "")
+        XCTAssertTrue(service.currentSegments.isEmpty)
+        await service.waitForBackgroundWorkForTesting()
+    }
+
     // MARK: - Safe to quit
 
     /// The update's "safe to quit" probe asks this: a run counts from its

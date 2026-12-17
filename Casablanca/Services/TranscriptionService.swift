@@ -295,6 +295,11 @@ final class TranscriptionService {
         // re-appearing) hits the guard above before the task even starts.
         transcribingMeetingID = meeting.id
         errorsByMeetingID[meeting.id] = nil
+        // Views show these as soon as the service names their meeting, which
+        // is now, not when this run's decode resets them in `transcribe()`.
+        currentSegments = []
+        progress = 0
+        statusMessage = ""
         runStarted(meeting.id)
         // Cleared so a re-transcription of the SAME meeting is still a change an
         // observer can see when it finishes — and ONLY then: a queued meeting
