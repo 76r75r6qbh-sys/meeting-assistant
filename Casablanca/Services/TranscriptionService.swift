@@ -386,6 +386,13 @@ final class TranscriptionService {
         queuedMeetingIDs.contains(meetingID)
     }
 
+    /// A run from its admission to the end of its pipeline (export and AAC
+    /// re-encode included, which `isTranscribing` does not cover), or a
+    /// meeting waiting for its turn. What an update must not quit under.
+    var hasWorkInFlight: Bool {
+        transcribingMeetingID != nil || !queuedMeetingIDs.isEmpty
+    }
+
     private func removeFromQueue(_ meetingID: UUID) {
         queuedMeetingIDs.removeAll { $0 == meetingID }
         queuedRequests[meetingID] = nil

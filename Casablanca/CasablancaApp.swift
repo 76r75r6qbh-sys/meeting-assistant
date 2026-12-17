@@ -286,7 +286,7 @@ final class AppModel {
         let summarization = summarizationService
         let probe = ClosureSafeToQuitProbe(
             isRecordingActive: { recording.isRecording },
-            isTranscriptionActive: { transcription.isTranscribing },
+            isTranscriptionActive: { transcription.hasWorkInFlight },
             isSummarizationActive: { summarization.isSummarizing }
         )
         let currentVersion: SemanticVersion

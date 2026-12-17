@@ -275,6 +275,39 @@ final class TranscriptionQueueTests: XCTestCase {
         XCTAssertNil(service.error(for: failing.id))
     }
 
+    // MARK: - Safe to quit
+
+    /// The update's "safe to quit" probe asks this: a run counts from its
+    /// admission to the end of its pipeline (not only the decode, which is
+    /// all `isTranscribing` covers), and a queued meeting counts too.
+    func testWorkInFlightCoversThePipelineTailAndTheQueue() async throws {
+        let context = try makeInMemoryModelContext()
+        let running = try makeMeeting(titled: "Running", in: context)
+        let waiting = try makeMeeting(titled: "Waiting", in: context)
+        let service = makeService()
+        let pipelineGate = Gate()
+        let observed = EventLog()
+        service.pipelineOverrideForTesting = makeFakePipeline(export: { [unowned service] _ in
+            // The decode is over; the pipeline tail still runs.
+            observed.append("tail: transcribing \(service.isTranscribing), in flight \(service.hasWorkInFlight)")
+            await pipelineGate.wait()
+        })
+        service.transcribeOverrideForTesting = { _, _ in makeResult(text: "hello") }
+
+        XCTAssertFalse(service.hasWorkInFlight, "idle")
+        start(service, running, context)
+        start(service, waiting, context)
+        XCTAssertTrue(service.hasWorkInFlight)
+        service.cancel(meetingID: running.id)
+        XCTAssertTrue(service.hasWorkInFlight, "the queued meeting still has to run")
+
+        pipelineGate.open()
+        await service.waitForBackgroundWorkForTesting()
+
+        XCTAssertEqual(observed.events, ["tail: transcribing false, in flight true"])
+        XCTAssertFalse(service.hasWorkInFlight, "nothing runs or waits")
+    }
+
     // MARK: - Launch re-queue
 
     /// Quit with A transcribing and B, C queued; relaunch: all three go back
@@ -480,11 +513,13 @@ final class TranscriptionQueueTests: XCTestCase {
         return result
     }
 
-    private func makeFakePipeline() -> PostTranscriptionPipeline {
+    private func makeFakePipeline(
+        export: @escaping PostTranscriptionPipeline.Exporter = { _ in }
+    ) -> PostTranscriptionPipeline {
         PostTranscriptionPipeline(
             correctTerminology: { transcript, _, _ in transcript },
             saveTranscript: { _, _ in URL(fileURLWithPath: "/dev/null") },
-            export: { _ in },
+            export: export,
             compress: { url in url },
             defaults: UserDefaults(suiteName: "transcription-queue-\(UUID().uuidString)")!
         )
