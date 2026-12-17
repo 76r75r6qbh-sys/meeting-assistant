@@ -35,10 +35,22 @@ final class WhisperPromptBuilderTests: XCTestCase {
 
     // MARK: - Tokens
 
-    func testMaxPromptTokensMatchesWhisperContext() {
-        // Whisper's text context is 448 tokens; WhisperKit keeps at most
-        // n_text_ctx/2 − 1 of a prompt.
-        XCTAssertEqual(WhisperPromptBuilder.maxPromptTokens, 223)
+    func testWindowTokenBudgetMatchesWhisperKitLoop() {
+        // WhisperKit's `Constants.maxTokenContext` is 448 / 2 = 224 and its
+        // decoder loop runs to `maxTokenContext - 1`.
+        XCTAssertEqual(WhisperPromptBuilder.windowTokenBudget, 223)
+    }
+
+    func testWhisperKitPromptCeilingMatchesItsTrim() {
+        // WhisperKit keeps the last `maxTokenContext / 2 - 1` prompt tokens.
+        XCTAssertEqual(WhisperPromptBuilder.whisperKitPromptCeiling, 111)
+    }
+
+    func testDefaultPromptTokenLimitIsMeasuredValueUnderTheCeiling() {
+        XCTAssertEqual(WhisperPromptBuilder.defaultPromptTokenLimit, 48)
+        XCTAssertLessThanOrEqual(
+            WhisperPromptBuilder.defaultPromptTokenLimit, WhisperPromptBuilder.whisperKitPromptCeiling
+        )
     }
 
     func testTokensNeverExceedLimit() {
@@ -49,7 +61,26 @@ final class WhisperPromptBuilderTests: XCTestCase {
             specialTokenBegin: Self.specialTokenBegin
         )
         XCTAssertFalse(tokens.isEmpty)
-        XCTAssertLessThanOrEqual(tokens.count, 223)
+        XCTAssertLessThanOrEqual(tokens.count, WhisperPromptBuilder.defaultPromptTokenLimit)
+    }
+
+    func testOverlongListKeepsTheFirstTermsThatFitWithinTheLimit() {
+        // " Term1, Term2, …" encodes to far more than 32 tokens; the prompt
+        // must be the head of the list (the user's highest-priority terms),
+        // never its tail, and never longer than the limit.
+        let terms = (1...300).map { "Term\($0)" }
+        let limit = 32
+        let prompt = WhisperPromptBuilder.prompt(
+            for: terms,
+            encode: Self.encodeByCharacter,
+            specialTokenBegin: Self.specialTokenBegin,
+            limit: limit
+        )
+        // " Term1, Term2, Term3, Term4" is 27 characters; adding ", Term5"
+        // makes 34.
+        XCTAssertEqual(prompt.terms, ["Term1", "Term2", "Term3", "Term4"])
+        XCTAssertEqual(Self.decodeByCharacter(prompt.tokens), " Term1, Term2, Term3, Term4")
+        XCTAssertLessThanOrEqual(prompt.tokens.count, limit)
     }
 
     func testWholeTermsOnly() {
@@ -67,7 +98,11 @@ final class WhisperPromptBuilderTests: XCTestCase {
         XCTAssertNotNil(k, "decoded prompt does not end at a term boundary: \(decoded)")
         if let k {
             let next = " " + terms.prefix(k + 1).joined(separator: ", ")
-            XCTAssertGreaterThan(next.unicodeScalars.count, 223, "a longer whole-term prompt would have fit")
+            XCTAssertGreaterThan(
+                next.unicodeScalars.count,
+                WhisperPromptBuilder.defaultPromptTokenLimit,
+                "a longer whole-term prompt would have fit"
+            )
         }
     }
 

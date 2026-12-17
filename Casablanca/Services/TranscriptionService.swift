@@ -687,7 +687,8 @@ final class TranscriptionService {
                 let prompt = WhisperPromptBuilder.prompt(
                     for: terms,
                     encode: { whisperKit.tokenizer?.encode(text: $0) ?? [] },
-                    specialTokenBegin: whisperKit.tokenizer?.specialTokens.specialTokenBegin ?? Int.max
+                    specialTokenBegin: whisperKit.tokenizer?.specialTokens.specialTokenBegin ?? Int.max,
+                    limit: baseResolved.promptTokenLimit
                 )
                 resolved = baseResolved.withPromptTokens(prompt.tokens)
                 promptTerms = prompt.terms
