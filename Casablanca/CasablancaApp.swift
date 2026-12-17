@@ -505,10 +505,10 @@ final class AppModel {
     ///
     /// Enum-typed stored properties don't filter reliably in SwiftData
     /// predicates, so fetch all and filter in memory — this is a one-shot at
-    /// launch over a small set. The fetch asks only for the columns the filter
-    /// reads; the transcript, notes and recording path the recovery reads next
-    /// are left to fault in for the few meetings that pass. (On macOS 27.2 the
-    /// SQL SwiftData issues was seen to select every column regardless.)
+    /// launch over a small set. `propertiesToFetch` names only the columns the
+    /// filter reads, but this is a request the framework currently ignores: on
+    /// macOS 27.2 SwiftData was observed to select every column regardless. It
+    /// is kept because it is harmless and the results are identical.
     static func meetingsInProcessing(in modelContext: ModelContext) -> [Meeting] {
         var descriptor = FetchDescriptor<Meeting>()
         descriptor.propertiesToFetch = [\.id, \.status]
@@ -612,9 +612,11 @@ final class AppModel {
     /// Empty when the fetch fails.
     ///
     /// Enum-typed stored properties don't filter reliably in SwiftData
-    /// predicates, so filter in memory. The fetch asks only for the two
-    /// columns the filter reads, not every meeting's transcript and speaker
-    /// data.
+    /// predicates, so filter in memory. `propertiesToFetch` names only the two
+    /// columns the filter reads, but this is a request the framework currently
+    /// ignores: on macOS 27.2 SwiftData was observed to select every column
+    /// regardless. It is kept because it is harmless and the results are
+    /// identical.
     static func meetingsInARecordingStatus(
         in modelContext: ModelContext,
         excluding excludedIDs: Set<UUID>

@@ -5,11 +5,15 @@ import XCTest
 
 /// The launch-time recovery sweeps and the series title fallback fetch every
 /// meeting with `propertiesToFetch` limited to the few small columns they
-/// filter on. An in-memory store may serve the rows whole, so every test here
-/// seeds an ON-DISK store through one container and reads it back through a
-/// new container on the same file: the meetings under test come from the
-/// partial fetch. Each meeting carries the heavy columns (transcript, speaker
-/// JSON), so a value the partial fetch fails to fault in shows up as wrong.
+/// filter on. That is a request the framework currently ignores: on macOS 27.2
+/// SwiftData was observed to select every column regardless, so it saves
+/// nothing; it is kept because it is harmless and the results are identical,
+/// which is what these tests pin. An in-memory store may serve the rows whole,
+/// so every test here seeds an ON-DISK store through one container and reads it
+/// back through a new container on the same file: the meetings under test come
+/// from the fetch that names those columns. Each meeting carries the heavy
+/// columns (transcript, speaker JSON), so a value that fetch fails to deliver
+/// shows up as wrong.
 @MainActor
 final class PartialMeetingFetchTests: XCTestCase {
 

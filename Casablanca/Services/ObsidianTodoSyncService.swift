@@ -56,11 +56,13 @@ enum ObsidianTodoSyncService {
         if let firstError { throw firstError }
     }
 
-    /// Every meeting, with only the stored properties the sync reads loaded
-    /// up front: `id` (row matching, logging), `title` and `date` (the note
-    /// file names, `ObsidianMeetingFiles.meetingFiles`). The `todos`
-    /// relationship faults in when read, as it does on a full fetch. Never
-    /// the transcript, summary or speaker columns: they are not read here.
+    /// Every meeting. `propertiesToFetch` names the stored properties the sync
+    /// reads: `id` (row matching, logging), `title` and `date` (the note file
+    /// names, `ObsidianMeetingFiles.meetingFiles`). This is a request the
+    /// framework currently ignores: on macOS 27.2 SwiftData was observed to
+    /// select every column regardless, transcript, summary and speaker data
+    /// included. It is kept because it is harmless and the results are
+    /// identical.
     private static func meetingsToSync() -> FetchDescriptor<Meeting> {
         var descriptor = FetchDescriptor<Meeting>()
         descriptor.propertiesToFetch = [\.id, \.title, \.date]
