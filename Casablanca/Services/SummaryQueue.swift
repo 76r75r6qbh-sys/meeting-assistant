@@ -1,0 +1,53 @@
+import Foundation
+
+/// What `SummarizationService` does with a new summary request. One summary
+/// runs at a time; a request for another meeting waits in a FIFO instead of
+/// being dropped, and a meeting is never in it twice.
+enum SummaryRequestAdmission {
+    enum Decision: Equatable {
+        case start
+        case enqueue
+        case ignore(IgnoreReason)
+    }
+
+    enum IgnoreReason: String, Equatable {
+        case alreadyRunning = "this meeting is already summarizing"
+        case alreadyPending = "this meeting is already waiting for its summary"
+    }
+
+    /// A cancelled run is on its way out: asking again for its meeting (Retry
+    /// right after Cancel) waits for it rather than being ignored.
+    static func decide(
+        meetingID: UUID,
+        runningMeetingID: UUID?,
+        runningIsCancelled: Bool,
+        pending: [UUID]
+    ) -> Decision {
+        if pending.contains(meetingID) { return .ignore(.alreadyPending) }
+        guard let runningMeetingID else { return .start }
+        if runningMeetingID == meetingID, !runningIsCancelled { return .ignore(.alreadyRunning) }
+        return .enqueue
+    }
+}
+
+/// Whether a pending summary request can still start when its turn comes. Time
+/// passes in the queue (a 2-hour meeting is minutes of LLM calls): the meeting
+/// can be deleted, or get a summary another way. An automatic request is held
+/// to `AutomaticSummaryTrigger` again; one the user made (Retry, Regenerate) is not.
+enum PendingSummaryCheck {
+    enum Verdict: Equatable {
+        case start
+        case drop(DropReason)
+    }
+
+    enum DropReason: String, Equatable {
+        case meetingDeleted = "the meeting was deleted"
+        case noLongerNeeded = "the meeting no longer needs an automatic summary"
+    }
+
+    static func verdict(meetingExists: Bool, isAutomatic: Bool, stillTriggersAutomatically: Bool) -> Verdict {
+        guard meetingExists else { return .drop(.meetingDeleted) }
+        if isAutomatic, !stillTriggersAutomatically { return .drop(.noLongerNeeded) }
+        return .start
+    }
+}

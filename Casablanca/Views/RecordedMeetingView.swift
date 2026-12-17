@@ -153,10 +153,10 @@ struct RecordedMeetingView: View {
         }
         .alert("Summary Error", isPresented: summaryErrorBinding) {
             Button("OK", role: .cancel) {
-                summarizationService.clearError()
+                summarizationService.clearError(for: meeting.id)
             }
         } message: {
-            Text(summarizationService.errorMessage ?? "Unable to summarize the meeting.")
+            Text(summarizationService.error(for: meeting.id) ?? "Unable to summarize the meeting.")
         }
     }
 
@@ -192,7 +192,7 @@ struct RecordedMeetingView: View {
                     onCancel: cancelActiveStage,
                     onRetry: retryFailedStage,
                     onDismissError: dismissPipelineError,
-                    onDismissWarning: { summarizationService.clearWarning() }
+                    onDismissWarning: { summarizationService.clearWarning(for: meeting.id) }
                 )
             }
 
@@ -293,8 +293,8 @@ struct RecordedMeetingView: View {
             isSummarizingThisMeeting: isSummarizingThisMeeting,
             summarizationPhase: summarizationService.phase,
             summarizationStartedAt: summarizationService.summarizationStartedAt,
-            summarizationError: summarizationService.errorMessage,
-            summarizationWarning: summarizationService.warningMessage,
+            summarizationError: summarizationService.error(for: meeting.id),
+            summarizationWarning: summarizationService.warning(for: meeting.id),
             summarizationProviderName: summarizationService.providerDisplayName,
             autoExportFailure: exportStatusCenter.failure(for: meeting.id),
             meetingStatus: meeting.status,
@@ -318,7 +318,7 @@ struct RecordedMeetingView: View {
         case .transcribing:
             transcriptionService.cancel(meetingID: meeting.id)
         case .summarizing:
-            summarizationService.cancelBackgroundWork()
+            summarizationService.cancel(meetingID: meeting.id)
         default:
             break
         }
@@ -330,8 +330,8 @@ struct RecordedMeetingView: View {
         case .transcription:
             onTranscribe()
         case .summarization:
-            summarizationService.clearError()
-            summarizationService.clearWarning()
+            summarizationService.clearError(for: meeting.id)
+            summarizationService.clearWarning(for: meeting.id)
             summarizationService.summarizeInBackground(meeting: meeting, modelContext: modelContext)
         case .export:
             exportStatusCenter.clearFailure(for: meeting.id)
@@ -345,8 +345,8 @@ struct RecordedMeetingView: View {
         case .transcription:
             break
         case .summarization:
-            summarizationService.clearError()
-            summarizationService.clearWarning()
+            summarizationService.clearError(for: meeting.id)
+            summarizationService.clearWarning(for: meeting.id)
         case .export:
             exportStatusCenter.clearFailure(for: meeting.id)
         }
@@ -420,8 +420,7 @@ struct RecordedMeetingView: View {
     /// meeting — the service is app-wide, so other meetings' detail views must
     /// not show this one's "generating…" state.
     private var isSummarizingThisMeeting: Bool {
-        summarizationService.isSummarizing
-            && summarizationService.summarizingMeetingID == meeting.id
+        summarizationService.isSummarizing(meeting.id)
     }
 
     /// Show the pipeline card whenever a stage is active, there's an error to
@@ -452,10 +451,10 @@ struct RecordedMeetingView: View {
 
     private var summaryErrorBinding: Binding<Bool> {
         Binding(
-            get: { summarizationService.errorMessage != nil },
+            get: { summarizationService.error(for: meeting.id) != nil },
             set: { newValue in
                 if !newValue {
-                    summarizationService.clearError()
+                    summarizationService.clearError(for: meeting.id)
                 }
             }
         )
@@ -602,23 +601,7 @@ struct RecordedMeetingView: View {
         automaticSummaryTriggeredFor = meeting.id
         // Runs in a service-owned background task — keeps going if the user
         // leaves this screen, and silently saves extracted to-dos on completion.
-        summarizationService.summarizeInBackground(meeting: meeting, modelContext: modelContext)
-    }
-}
-
-/// Whether the detail view should request the automatic summary for a meeting.
-/// Pure, so the per-meeting rule is testable without SwiftUI.
-enum AutomaticSummaryTrigger {
-    static func shouldTrigger(
-        meetingID: UUID,
-        alreadyTriggeredFor: UUID?,
-        isEnabled: Bool,
-        transcript: String?,
-        summary: String?
-    ) -> Bool {
-        guard isEnabled, alreadyTriggeredFor != meetingID else { return false }
-        let hasTranscript = transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        let hasSummary = summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        return hasTranscript && !hasSummary
+        // Automatic, so a turn that comes after waiting is checked again.
+        summarizationService.requestAutomaticSummary(meeting: meeting, modelContext: modelContext)
     }
 }

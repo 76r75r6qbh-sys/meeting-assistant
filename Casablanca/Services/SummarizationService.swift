@@ -109,12 +109,35 @@ final class SummarizationService {
     /// without re-reading preferences off-thread.
     private(set) var providerDisplayName = "the model"
 
-    var errorMessage: String?
-    var warningMessage: String?
+    /// The warning of the most recent `summarizeWithFacts` call, for its
+    /// direct callers. A background run files it under its meeting; views
+    /// read `warning(for:)`.
+    private(set) var warningMessage: String?
+
+    /// What a background run ended with, per meeting: the service is app-wide
+    /// and runs one meeting after another, so one meeting's failure must not
+    /// show (or be cleared) on another's screen.
+    private var errorsByMeetingID: [UUID: String] = [:]
+    private var warningsByMeetingID: [UUID: String] = [:]
 
     /// The meeting currently being summarized in the background (nil when idle).
     /// Lets list rows show a spinner on the specific meeting being processed.
     private(set) var summarizingMeetingID: UUID?
+
+    /// Meetings waiting for their summary while another one runs, oldest
+    /// first; each starts when the one before it ends, however that ends.
+    private(set) var pendingMeetingIDs: [UUID] = []
+
+    /// What a pending meeting was asked with, kept until its turn comes.
+    private struct PendingRequest {
+        let modelContext: ModelContext
+        let templateID: String?
+        /// From the pipeline (re-checked against `AutomaticSummaryTrigger`
+        /// when its turn comes), not from the user.
+        let isAutomatic: Bool
+    }
+
+    @ObservationIgnored private var pendingRequests: [UUID: PendingRequest] = [:]
 
     /// Wall-clock time the current summarization began (nil when idle). Used by
     /// the pipeline-status UI to show elapsed time for the indeterminate
@@ -195,9 +218,15 @@ final class SummarizationService {
     private let exportCoalescer: MeetingExportCoalescer
     private let automaticExporter: MeetingExportCoalescer.AutomaticExporter
 
-    /// Where the automatic export after an auto-accept reports its status;
+    /// Where the automatic export after a saved summary reports its status;
     /// set by `AppModel` to its `ExportStatusCenter`.
     var exportReporter: ExportStatusCenter?
+
+    /// A long meeting is minutes of LLM calls nobody watches: an idle sleep
+    /// must not freeze them. One assertion while a summary runs or waits.
+    private let sleepPreventer: SleepPreventing
+    private static let sleepPreventionReason = "Casablanca is summarizing a meeting"
+    @ObservationIgnored private var sleepAssertion: SleepPreventionToken?
 
     init(
         providerFactory: @escaping () -> LLMProvider = { LLMProviderFactory.current() },
@@ -210,7 +239,8 @@ final class SummarizationService {
         calendar: Calendar = .current,
         todoDecisionLog: TodoDecisionLog = .shared,
         exportCoalescer: MeetingExportCoalescer = .shared,
-        automaticExporter: @escaping MeetingExportCoalescer.AutomaticExporter = MeetingExportCoalescer.liveAutomaticExporter
+        automaticExporter: @escaping MeetingExportCoalescer.AutomaticExporter = MeetingExportCoalescer.liveAutomaticExporter,
+        sleepPreventer: SleepPreventing = ProcessInfoSleepPreventer()
     ) {
         self.providerFactory = providerFactory
         self.userDefaults = userDefaults
@@ -221,6 +251,7 @@ final class SummarizationService {
         self.todoDecisionLog = todoDecisionLog
         self.exportCoalescer = exportCoalescer
         self.automaticExporter = automaticExporter
+        self.sleepPreventer = sleepPreventer
     }
 
     /// Summarize in a service-owned task that is NOT tied to any view's
@@ -231,28 +262,100 @@ final class SummarizationService {
     /// only — nothing reaches the vault until accepted; see
     /// `ProposedTodoPlanner` / `TodoReviewService`), accepts the verified ones
     /// when `autoAcceptVerifiedTodos` is on (logged as `auto_accept`), then
-    /// persists and, when anything was accepted, schedules the automatic
-    /// export. A meeting deleted or soft-deleted while the provider answered
-    /// gets none of this.
+    /// persists and schedules the automatic export (once, whether or not
+    /// anything was accepted). A meeting deleted or soft-deleted while the
+    /// provider answered gets none of this.
+    ///
+    /// One summary runs at a time. A request for another meeting while one
+    /// runs waits in `pendingMeetingIDs` and starts when the running one ends
+    /// (succeeded, failed or cancelled); a request for the meeting that is
+    /// already running or waiting is ignored. This one is the user's own
+    /// (Summarize, Retry, Regenerate, the detail view's fallback).
     func summarizeInBackground(meeting: Meeting, modelContext: ModelContext, templateID: String? = nil) {
-        // If a summary is already in flight, do nothing — never cancel/restart a
-        // running summary (e.g. when the view re-appears and re-triggers this).
-        guard !isSummarizing else { return }
-        // Mark busy synchronously so a near-simultaneous re-trigger can't double-start.
+        request(meeting: meeting, modelContext: modelContext, templateID: templateID, isAutomatic: false)
+    }
+
+    /// The automatic summary the post-transcription pipeline asks for. Like
+    /// `summarizeInBackground`, but when it has to wait, it is checked against
+    /// `AutomaticSummaryTrigger` again once its turn comes, and dropped if the
+    /// meeting no longer qualifies (it got a summary meanwhile, say).
+    func requestAutomaticSummary(meeting: Meeting, modelContext: ModelContext) {
+        request(meeting: meeting, modelContext: modelContext, templateID: nil, isAutomatic: true)
+    }
+
+    /// True while `meetingID` is the meeting being summarized.
+    func isSummarizing(_ meetingID: UUID) -> Bool {
+        summarizingMeetingID == meetingID
+    }
+
+    /// True while `meetingID` waits for another meeting's summary to end.
+    func isPending(_ meetingID: UUID) -> Bool {
+        pendingMeetingIDs.contains(meetingID)
+    }
+
+    /// The error `meetingID`'s last background summary ended with, if any.
+    func error(for meetingID: UUID) -> String? {
+        errorsByMeetingID[meetingID]
+    }
+
+    /// The non-fatal warning `meetingID`'s last background summary left, if any.
+    func warning(for meetingID: UUID) -> String? {
+        warningsByMeetingID[meetingID]
+    }
+
+    private func request(meeting: Meeting, modelContext: ModelContext, templateID: String?, isAutomatic: Bool) {
+        let decision = SummaryRequestAdmission.decide(
+            meetingID: meeting.id,
+            runningMeetingID: summarizingMeetingID,
+            runningIsCancelled: backgroundTask?.isCancelled == true,
+            pending: pendingMeetingIDs
+        )
+        switch decision {
+        case .ignore(let reason):
+            Log.summarization.notice("summary request ignored: \(reason.rawValue, privacy: .public)")
+        case .enqueue:
+            pendingMeetingIDs.append(meeting.id)
+            pendingRequests[meeting.id] = PendingRequest(
+                modelContext: modelContext,
+                templateID: templateID,
+                isAutomatic: isAutomatic
+            )
+            Log.summarization.notice(
+                "summary queued behind the running one; \(self.pendingMeetingIDs.count, privacy: .public) waiting"
+            )
+        case .start:
+            start(meeting: meeting, modelContext: modelContext, templateID: templateID)
+        }
+    }
+
+    private func start(meeting: Meeting, modelContext: ModelContext, templateID: String?) {
+        // Marked busy synchronously so a near-simultaneous re-trigger (a view
+        // re-appearing) is ignored or queued instead of starting a second run.
         isSummarizing = true
         summarizingMeetingID = meeting.id
         summarizationStartedAt = Date()
+        // A new run for this meeting supersedes what its last one left.
+        errorsByMeetingID[meeting.id] = nil
+        warningsByMeetingID[meeting.id] = nil
+        beginSleepPrevention()
+        let meetingID = meeting.id
 
         backgroundTask = Task { @MainActor in
             // Guarantees the busy flag clears on every exit path, including the
-            // early "no source material" throw inside summarize().
+            // early "no source material" throw inside summarize(), and that the
+            // next pending meeting starts however this run ended.
             defer {
                 self.isSummarizing = false
                 self.summarizingMeetingID = nil
                 self.summarizationStartedAt = nil
+                self.startNextPendingSummary()
+                if self.summarizingMeetingID == nil {
+                    self.endSleepPrevention()
+                }
             }
             do {
                 let outcome = try await self.summarizeWithFacts(meeting: meeting, templateID: templateID)
+                self.warningsByMeetingID[meetingID] = self.warningMessage
                 // The meeting may have been deleted (or soft-deleted, in its
                 // undo grace period) while the provider answered: write
                 // nothing onto it, propose nothing, accept nothing into the vault.
@@ -273,11 +376,10 @@ final class SummarizationService {
                     aliases: AppPreferences.userNameAliases(in: self.userDefaults),
                     includeUnassigned: AppPreferences.includeUnassignedActionItems(in: self.userDefaults)
                 )
-                var autoAccepted = 0
                 do {
                     try TodoReviewService.replaceProposedTodos(for: meeting, with: proposals, in: modelContext)
                     if self.userDefaults.bool(forKey: AppPreferenceKey.autoAcceptVerifiedTodos) {
-                        autoAccepted = try TodoReviewService.acceptAllVerified(
+                        _ = try TodoReviewService.acceptAllVerified(
                             in: meeting,
                             in: modelContext,
                             userDefaults: self.userDefaults,
@@ -288,33 +390,96 @@ final class SummarizationService {
                 } catch {
                     // The summary itself succeeded; failed proposals are a warning, not a failure.
                     Log.summarization.warning("Proposing meeting to-dos failed: \(error.localizedDescription)")
-                    // Surfaced by MeetingPipelinePresentation (errorMessage ??
-                    // warningMessage) in the ProcessingStatusCard error row,
-                    // with a Dismiss affordance.
-                    self.warningMessage = "Summary generated, but proposing its to-dos failed: \(error.localizedDescription)"
+                    // Surfaced by MeetingPipelinePresentation (error ?? warning)
+                    // in the ProcessingStatusCard error row, with a Dismiss
+                    // affordance.
+                    self.warningsByMeetingID[meetingID] =
+                        "Summary generated, but proposing its to-dos failed: \(error.localizedDescription)"
                 }
                 do {
                     try modelContext.save()
                 } catch {
                     Log.summarization.error("Saving summary failed: \(error.localizedDescription)")
                 }
-                // Accepted to-dos change the meeting's note: export it like
-                // an accept in the review strip does.
-                if autoAccepted > 0 {
-                    self.exportCoalescer.scheduleAutomaticExport(
-                        of: meeting,
-                        reporter: self.exportReporter,
-                        defaults: self.userDefaults,
-                        export: self.automaticExporter
-                    )
-                }
+                // The note changed (summary, and any accepted to-dos): one
+                // coalesced export, which respects the auto-export preference.
+                self.exportCoalescer.scheduleAutomaticExport(
+                    of: meeting,
+                    reporter: self.exportReporter,
+                    defaults: self.userDefaults,
+                    export: self.automaticExporter
+                )
             } catch {
                 // Cancellation (Swift's CancellationError or a wrapped URLSession
                 // cancel) is not a real failure — never surface it.
                 if Task.isCancelled { return }
-                self.errorMessage = error.localizedDescription
+                self.errorsByMeetingID[meetingID] = error.localizedDescription
             }
         }
+    }
+
+    /// Starts the oldest pending meeting that can still run. Time passes in the
+    /// queue, so each one is checked again first; one that can no longer run is
+    /// dropped (with a log line) and the next one is tried.
+    private func startNextPendingSummary() {
+        while let meetingID = pendingMeetingIDs.first {
+            pendingMeetingIDs.removeFirst()
+            guard let request = pendingRequests.removeValue(forKey: meetingID) else { continue }
+
+            let meeting = Self.fetchMeeting(id: meetingID, in: request.modelContext)
+                .flatMap { isAlive($0) ? $0 : nil }
+            let verdict = PendingSummaryCheck.verdict(
+                meetingExists: meeting != nil,
+                isAutomatic: request.isAutomatic,
+                stillTriggersAutomatically: meeting.map {
+                    AutomaticSummaryTrigger.shouldTrigger(
+                        meetingID: $0.id,
+                        alreadyTriggeredFor: nil,
+                        isEnabled: userDefaults.bool(forKey: AppPreferenceKey.autoSummarizeAfterTranscription),
+                        transcript: $0.transcript,
+                        summary: $0.summary
+                    )
+                } ?? false
+            )
+            guard case .start = verdict, let meeting else {
+                if case .drop(let reason) = verdict {
+                    Log.summarization.notice("dropped a pending summary: \(reason.rawValue, privacy: .public)")
+                }
+                continue
+            }
+            Log.summarization.notice("starting the next pending summary")
+            start(meeting: meeting, modelContext: request.modelContext, templateID: request.templateID)
+            return
+        }
+    }
+
+    private static func fetchMeeting(id: UUID, in modelContext: ModelContext) -> Meeting? {
+        let descriptor = FetchDescriptor<Meeting>(predicate: #Predicate { $0.id == id })
+        do {
+            return try modelContext.fetch(descriptor).first
+        } catch {
+            Log.summarization.error("fetching a pending meeting failed: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func beginSleepPrevention() {
+        guard sleepAssertion == nil else { return }
+        sleepAssertion = sleepPreventer.begin(reason: Self.sleepPreventionReason)
+        Log.summarization.notice(
+            "Holding an idle-sleep assertion: \(Self.sleepPreventionReason, privacy: .public)"
+        )
+    }
+
+    /// Called only once nothing runs; nothing is pending then either, since
+    /// a run that ends starts the next pending one first.
+    private func endSleepPrevention() {
+        guard let sleepAssertion else { return }
+        self.sleepAssertion = nil
+        sleepAssertion.end()
+        Log.summarization.notice(
+            "Released the idle-sleep assertion: \(Self.sleepPreventionReason, privacy: .public)"
+        )
     }
 
     /// Still in its context, not deleted and not soft-deleted.
@@ -356,7 +521,6 @@ final class SummarizationService {
         let provider = providerFactory()
 
         isSummarizing = true
-        errorMessage = nil
         warningMessage = nil
         providerDisplayName = provider.displayName
         phase = .sending
@@ -1393,20 +1557,37 @@ final class SummarizationService {
         SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Cancels the detached background summarization task, if any. Called on app
-    /// termination so the view-independent task doesn't outlive the process. The
-    /// `Task.isCancelled` guard in `summarizeInBackground`'s catch suppresses the
-    /// resulting cancellation error, so this is a clean stop.
+    /// Cancels the detached background summarization task, if any, and drops
+    /// every pending one. Called on app termination so the view-independent
+    /// work doesn't outlive the process (nor start the next meeting). The
+    /// `Task.isCancelled` guard in the run's catch suppresses the resulting
+    /// cancellation error, so this is a clean stop.
     func cancelBackgroundWork() {
+        pendingMeetingIDs.removeAll()
+        pendingRequests.removeAll()
         backgroundTask?.cancel()
     }
 
-    func clearError() {
-        errorMessage = nil
+    /// Cancels `meetingID`'s summary: the running one is stopped (the next
+    /// pending meeting then starts), a pending one is taken out of the queue.
+    func cancel(meetingID: UUID) {
+        if summarizingMeetingID == meetingID {
+            backgroundTask?.cancel()
+        } else if isPending(meetingID) {
+            pendingMeetingIDs.removeAll { $0 == meetingID }
+            pendingRequests[meetingID] = nil
+            Log.summarization.notice("cancelled a pending summary")
+        }
     }
 
-    func clearWarning() {
-        warningMessage = nil
+    /// Dismisses the error `meetingID`'s last background summary left.
+    func clearError(for meetingID: UUID) {
+        errorsByMeetingID[meetingID] = nil
+    }
+
+    /// Dismisses the warning `meetingID`'s last background summary left.
+    func clearWarning(for meetingID: UUID) {
+        warningsByMeetingID[meetingID] = nil
     }
 
     static func fetchAvailableModels(endpoint: String? = nil) async throws -> [String] {

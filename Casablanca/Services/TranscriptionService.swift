@@ -191,6 +191,11 @@ final class TranscriptionService {
     private var sleepAssertion: SleepPreventionToken?
     private var sleepAssertionHolders = 0
 
+    /// How the post-transcription pipeline asks for a completed meeting's
+    /// automatic summary. Set by `AppModel` to `SummarizationService`, which
+    /// it creates alongside this service; nothing by default.
+    @ObservationIgnored var automaticSummaryRequester: PostTranscriptionPipeline.SummaryRequester = { _, _ in }
+
     /// Keeping the model resident between meetings is a convenience; the system
     /// needing that RAM outranks it, so pressure hands it straight back.
     private let memoryPressureMonitor: MemoryPressureMonitoring
@@ -354,7 +359,8 @@ final class TranscriptionService {
         return PostTranscriptionPipeline.live(
             terminologyService: terminologyService,
             exportReporter: exportReporter,
-            speakerStatus: { [weak self] message in self?.statusMessage = message }
+            speakerStatus: { [weak self] message in self?.statusMessage = message },
+            requestSummary: automaticSummaryRequester
         )
     }
 

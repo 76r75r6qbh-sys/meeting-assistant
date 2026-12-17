@@ -485,7 +485,9 @@ final class TodoReviewServiceTests: XCTestCase {
                 attendeeProvider: StaticAttendeeProvider(attendees: []),
                 prepLoader: { _, _ in nil },
                 calendar: SummaryFixtures.amsterdamCalendar,
-                todoDecisionLog: log
+                todoDecisionLog: log,
+                exportCoalescer: MeetingExportCoalescer(delay: .zero, sleep: { _ in }),
+                automaticExporter: { _, _, _ in }
             )
             let context = try makeContext()
             let meeting = Meeting(title: "Offerte", date: SummaryFixtures.meetingDate, status: .completed)
@@ -498,7 +500,7 @@ final class TodoReviewServiceTests: XCTestCase {
                 try await Task.sleep(nanoseconds: 5_000_000)
             }
             XCTAssertFalse(service.isSummarizing)
-            XCTAssertNil(service.errorMessage)
+            XCTAssertNil(service.error(for: meeting.id))
 
             let rows = try todos(of: meeting, in: context)
             XCTAssertEqual(rows.map(\.text), ["Plan de demo", "Stuur offerte naar Kim"])
@@ -585,6 +587,7 @@ final class TodoReviewServiceTests: XCTestCase {
         meeting.transcript = "[00:10] Joris: Ik stuur de offerte naar Kim vrijdag.\n[00:20] Kim: Prima."
         context.insert(meeting)
         try context.save()
+        let id = meeting.id
         nonisolated(unsafe) let doomed = meeting
         nonisolated(unsafe) let doomedContext = context
         let service = makeAutoAcceptService(vault: vault, log: log, recorder: recorder, coalescer: coalescer) {
@@ -602,7 +605,7 @@ final class TodoReviewServiceTests: XCTestCase {
         XCTAssertEqual(vaultContents(vault), [], "nothing reaches the vault")
         XCTAssertEqual(try entries(in: log).count, 0, "nothing is logged")
         XCTAssertTrue(recorder.exported.isEmpty, "nothing is exported")
-        XCTAssertNil(service.errorMessage)
+        XCTAssertNil(service.error(for: id))
     }
 
     /// Soft-deleted (undo grace period) while the provider answers: the same.
@@ -633,9 +636,10 @@ final class TodoReviewServiceTests: XCTestCase {
         XCTAssertTrue(recorder.exported.isEmpty)
     }
 
-    /// Auto-accepted to-dos change the meeting's note: an export is scheduled,
-    /// with the service's reporter. With nothing accepted, none is.
-    func testAutoAcceptSchedulesAnExportWithTheServiceReporter() async throws {
+    /// Every saved summary schedules exactly one export, with the service's
+    /// reporter, whether or not to-dos were auto-accepted: the auto-accept
+    /// path does not add a second one.
+    func testEverySavedSummarySchedulesOneExportWithTheServiceReporter() async throws {
         for autoAccept in [true, false] {
             let context = try makeContext()
             let vault = makeScratchVault("todo-auto-export")
@@ -656,7 +660,7 @@ final class TodoReviewServiceTests: XCTestCase {
 
             let rows = try todos(of: meeting, in: context)
             XCTAssertEqual(rows.map(\.status), [autoAccept ? .accepted : .proposed])
-            XCTAssertEqual(recorder.exported.map(\.0), autoAccept ? [meeting.id] : [])
+            XCTAssertEqual(recorder.exported.map(\.0), [meeting.id])
             XCTAssertTrue(recorder.exported.allSatisfy { $0.1 === reporter }, "the service's reporter is passed on")
         }
     }

@@ -636,7 +636,7 @@ final class SummarizationServiceTests: XCTestCase {
         XCTAssertFalse(service.isSummarizing)
         XCTAssertEqual(stub.calls.count, 1, "part 2 is never requested after the cancel")
         XCTAssertTrue(isMapCall(try XCTUnwrap(stub.calls.first)))
-        XCTAssertNil(service.errorMessage, "cancellation is not a failure")
+        XCTAssertNil(service.error(for: meeting.id), "cancellation is not a failure")
         XCTAssertNil(meeting.summary)
     }
 
@@ -1357,7 +1357,9 @@ final class SummarizationServiceTests: XCTestCase {
             userDefaults: defaults,
             attendeeProvider: StaticAttendeeProvider(attendees: []),
             prepLoader: { _, _ in nil },
-            calendar: SummaryFixtures.amsterdamCalendar
+            calendar: SummaryFixtures.amsterdamCalendar,
+            exportCoalescer: MeetingExportCoalescer(delay: .zero, sleep: { _ in }),
+            automaticExporter: { _, _, _ in }
         )
     }
 
@@ -1628,7 +1630,6 @@ final class SummarizationServiceTests: XCTestCase {
         XCTAssertEqual(outcome.factsSource, .markdownFallback)
         XCTAssertEqual(outcome.facts.actionItems.map(\.task), ["Mail Kim"])
         XCTAssertEqual(service.warningMessage, SummarizationService.factsFallbackWarning)
-        XCTAssertNil(service.errorMessage)
     }
 
     func testCancellationDuringTheRepairCallPropagates() async throws {
@@ -1866,7 +1867,9 @@ final class SummarizationServiceTests: XCTestCase {
             userDefaults: defaults,
             attendeeProvider: StaticAttendeeProvider(attendees: []),
             prepLoader: { _, _ in nil },
-            calendar: SummaryFixtures.amsterdamCalendar
+            calendar: SummaryFixtures.amsterdamCalendar,
+            exportCoalescer: MeetingExportCoalescer(delay: .zero, sleep: { _ in }),
+            automaticExporter: { _, _, _ in }
         )
     }
 
@@ -1877,7 +1880,7 @@ final class SummarizationServiceTests: XCTestCase {
             try await Task.sleep(nanoseconds: 5_000_000)
         }
         XCTAssertFalse(service.isSummarizing)
-        XCTAssertNil(service.errorMessage)
+        XCTAssertNil(service.error(for: meeting.id))
     }
 
     func testBackgroundSummaryStoresAllItemsAndProposesOnlyMine() async throws {
@@ -2144,7 +2147,6 @@ final class SummarizationServiceTests: XCTestCase {
             XCTAssertEqual(outcome.facts.actionItems.map(\.verified), [.unsupported, .unverified], "the pre-check verdict stays")
             XCTAssertEqual(outcome.facts.decisions.map(\.verified), [.unverified])
             XCTAssertEqual(service.warningMessage, SummarizationService.verificationFailedWarning)
-            XCTAssertNil(service.errorMessage)
             XCTAssertTrue(outcome.parsed.rawMarkdown.contains("- **Joris** — Plan de demo [00:20]"))
         }
     }

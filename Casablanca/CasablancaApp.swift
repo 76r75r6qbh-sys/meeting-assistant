@@ -265,6 +265,11 @@ final class AppModel {
     init() {
         meetingListViewModel = MeetingListViewModel(calendarService: calendarService)
         summarizationService.exportReporter = exportStatusCenter
+        // A meeting transcribed in the background is summarized without being
+        // opened: the pipeline asks, the summarization service runs or queues it.
+        transcriptionService.automaticSummaryRequester = { [summarizationService] meeting, modelContext in
+            summarizationService.requestAutomaticSummary(meeting: meeting, modelContext: modelContext)
+        }
         meetingStartNotifier = MeetingStartNotifier(calendarService: calendarService)
         recordingController = MeetingRecordingController(recordingService: recordingService)
 
