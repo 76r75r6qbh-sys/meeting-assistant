@@ -49,8 +49,8 @@ struct ClaudeCLIProvider: LLMProvider {
     /// nothing about a long generation — so this is derived from output size
     /// instead: ~3500 tokens at the ~20 tokens/sec an `opus`-class model sustains
     /// is ~175s, plus prompt processing and start-up. 300s leaves ~1.7× headroom
-    /// over that worst case. The callers' own 120s would cut it off mid-summary
-    /// and, because a timeout is transient, bill two more attempts doing the same.
+    /// over that worst case. The callers' own 120s would cut it off mid-summary,
+    /// and a timeout here is not retried, so the step would simply fail.
     var preferredTimeout: TimeInterval? { 300 }
 
     /// Never: every call is billed and answered over the network, so echoing a
@@ -307,9 +307,12 @@ struct ClaudeCLIProvider: LLMProvider {
                 // fix, and Settings points them at the field.
                 throw LLMProviderError.invalidEndpoint(provider: displayName)
             case .timedOut:
+                // NON-transient on purpose: a retry sends the identical prompt to a
+                // call that already ran for the whole budget, so it would most likely
+                // time out again and turn one stuck step into `maxAttempts` × timeout.
                 throw LLMProviderError.requestFailed(
                     provider: displayName,
-                    kind: .network(.timedOut),
+                    kind: .processTimedOut,
                     message: "\(displayName) did not respond within \(Int(timeout)) seconds."
                 )
             case .outputIncomplete:

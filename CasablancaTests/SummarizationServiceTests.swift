@@ -174,8 +174,8 @@ final class SummarizationServiceTests: XCTestCase {
 
     /// The 120s at this call site was chosen for a local model. A provider that pays
     /// a network round trip per call states its own budget, and it has to arrive —
-    /// this generation is wrapped in `LLMRetryPolicy`, so a timeout that fires costs
-    /// three billed generations instead of one slow success.
+    /// a timeout that fires costs a billed generation and a failed summary instead
+    /// of one slow success.
     func testSummarizeUsesTheProvidersPreferredTimeoutWhenItHasOne() async throws {
         let stub = StubLLMProvider(preferredTimeout: 300, outcomes: [.success(SummaryFixtures.withFacts("# Summary\nWe ship Friday."))])
         let service = makeService(stub)
