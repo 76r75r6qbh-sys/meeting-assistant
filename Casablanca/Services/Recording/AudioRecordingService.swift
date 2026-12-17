@@ -387,7 +387,7 @@ final class AudioRecordingService {
         Log.recording.notice(
             """
             Recording stopped for meeting \(meeting.id.uuidString, privacy: .public): merged \
-            \(segmentURLs.count, privacy: .public) segment(s) into \(finalURL.path, privacy: .public) (\(duration, privacy: .public)s); \
+            \(segmentURLs.count, privacy: .public) segment(s) into \(finalURL.path, privacy: .private) (\(duration, privacy: .public)s); \
             mergeSegments took \(mergeSegmentsMs, privacy: .public) ms, mergeTracks took \(mergeTracksMs, privacy: .public) ms
             """
         )
