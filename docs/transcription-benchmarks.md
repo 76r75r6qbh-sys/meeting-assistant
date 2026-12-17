@@ -201,6 +201,10 @@ sent to Whisper as previous-text prompt tokens (`DecodingOptions.promptTokens`):
 `whisperPromptTerms` (default on) A/Bs it; the summary line reports `promptTerms=` and
 `promptTokens=<n>`, and the benchmark JSON now records the options the run actually used.
 
+> Superseded on 2026-12-17: the 223-token figure rested on a 448-token context, WhisperKit's
+> is 224 per window, and the prompt was measured to remove 30 to 45 % of the words. The key
+> is now **off by default**; see "Model and prompt measurements, 2026-12-17" below.
+
 Whisper can echo a prompt on a window with no speech. A segment is dropped from the live
 list, the final segments and the full text (always checked on the cleaned text) when its
 normalised text (lowercase, letters and digits only) equals the joined prompt or is a
@@ -301,9 +305,26 @@ missing.
 `WhisperPromptBuilder.maxPromptTokens = 223` assumes a 448-token context; half of that
 prompt never reaches the model (the first half of the term list).
 
-Not changed by this measurement: `promptTerms` is still on by default. Options are to turn
-it off by default (the dictionary pass after transcription still corrects spellings), or to
-cap the prompt at a few dozen tokens and measure again.
+**A capped prompt still costs words.** The prompt limit became a hidden key
+(`whisperPromptTokenLimit`, clamped to 1–111, default 48) and was measured once on large-v3
+with a Debug build of that change:
+
+| Model | Prompt limit | tokens sent | transcribeWall s | fallback windows | words | vs reference % | vs the unprompted run % |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| large-v3 | none (prompt off) | 0 | 669 | 1 / 126 | 8256 | 10.34 | n/a |
+| large-v3 | 48 | 47 | 952 (Debug) | 3 / 126 | 6462 | 28.39 | 26.13 |
+| large-v3 | 223 (111 reach the model) | 111 | 1513 | 3 / 124 | 4537 | 49.20 | n/a |
+
+A 47-token prompt leaves about 170 positions for the transcript and still removes about
+22 % of the words. From 0 to 47 to 111 prompt tokens the loss grows roughly in proportion,
+about 35 to 40 words per prompt token on this file, so no limit that carries a useful term
+list keeps the transcript whole. Whether all of that is the position budget (dense windows)
+or partly the model following a comma-separated list as "previous text" was not separated.
+
+**Decision: `whisperPromptTerms` is off by default.** The terminology pass after
+transcription still corrects spellings. `-whisperPromptTerms YES` with
+`-whisperPromptTokenLimit <n>` remains available for measuring; a default should only come
+back with a run that shows the word count of the unprompted transcript.
 
 On the model gate: the reference is an unprompted large-v3-era transcript, so "vs reference"
 favours large-v3. Turbo and medium both sit about 26 % from it, which says they differ from
