@@ -150,6 +150,89 @@ final class ObsidianTodoSyncRefreshTests: XCTestCase {
         XCTAssertEqual(rows.last?.meetingID, otherID)
     }
 
+    // MARK: - On-disk store: the partial meetings fetch really applies
+
+    /// An in-memory store may serve the meetings whole. Here the rows are
+    /// written through one container and refreshed through a new one on the
+    /// same file, so the refresh's meetings come from the partial fetch.
+    func testOnDiskStoreReleasesRowsWhoseLinesWereRemoved() throws {
+        let storeURL = makeStoreURL()
+        let vaultURL = makeScratchVault("todo-refresh")
+        let defaults = makeDefaults(vaultURL: vaultURL)
+        try seedSyncedMeetingWithTwoTasks(in: try openStore(at: storeURL), vaultURL: vaultURL, defaults: defaults)
+        try writeNote(
+            "2025-04-12 Weekly Sync - Notes.md",
+            vaultURL: vaultURL,
+            "# Notes\n\nSome discussion.\n\n## Action Items\n\n"
+        )
+
+        try ObsidianTodoSyncService.refreshAllTodos(in: ModelContext(try openStore(at: storeURL)), userDefaults: defaults)
+
+        XCTAssertEqual(try snapshot(in: ModelContext(try openStore(at: storeURL))), [])
+    }
+
+    func testOnDiskStoreLineMovedToAnotherMeetingsNoteKeepsItsRow() throws {
+        let storeURL = makeStoreURL()
+        let vaultURL = makeScratchVault("todo-refresh")
+        let defaults = makeDefaults(vaultURL: vaultURL)
+        let otherID: UUID
+        do {
+            let seed = try openStore(at: storeURL)
+            try seedSyncedMeetingWithTwoTasks(in: seed, vaultURL: vaultURL, defaults: defaults)
+            otherID = try insertMeeting("Other Sync", in: seed)
+        }
+        try writeNote(
+            "2025-04-12 Weekly Sync - Notes.md",
+            vaultURL: vaultURL,
+            "## Action Items\n\n- [ ] First task <!-- casablanca-todo: \(firstID) -->\n"
+        )
+        try writeNote(
+            "2025-04-12 Other Sync - Notes.md",
+            vaultURL: vaultURL,
+            "## Action Items\n\n- [ ] Second task <!-- casablanca-todo: \(secondID) -->\n"
+        )
+
+        try ObsidianTodoSyncService.refreshAllTodos(in: ModelContext(try openStore(at: storeURL)), userDefaults: defaults)
+
+        let rows = try snapshot(in: ModelContext(try openStore(at: storeURL)))
+        XCTAssertEqual(rows.map(\.text), ["First task", "Second task"])
+        XCTAssertEqual(rows.last?.id.uuidString, secondID)
+        XCTAssertEqual(rows.last?.meetingID, otherID)
+    }
+
+    // MARK: - Two rows sharing one id
+
+    /// The schema has no uniqueness constraint on `TodoItem.id`. The refresh
+    /// only ever deletes the row its index holds for an id, as it did before
+    /// it walked `meeting.todos`: one of the two rows goes per refresh.
+    func testOnlyOneOfTwoRowsSharingAnIdIsReleasedPerRefresh() throws {
+        let container = try makeContainer()
+        let vaultURL = makeScratchVault("todo-refresh")
+        let defaults = makeDefaults(vaultURL: vaultURL)
+        let notePath = notesURL("2025-04-12 Weekly Sync - Notes.md", vaultURL: vaultURL).path
+        let sharedID = try XCTUnwrap(UUID(uuidString: firstID))
+        do {
+            let seed = ModelContext(container)
+            let meeting = try makeMeeting("Weekly Sync")
+            seed.insert(meeting)
+            for text in ["First copy", "Second copy"] {
+                seed.insert(TodoItem(id: sharedID, text: text, sourceFilePath: notePath, meeting: meeting))
+            }
+            try seed.save()
+        }
+        try writeNote("2025-04-12 Weekly Sync - Notes.md", vaultURL: vaultURL, "# Notes\n\n## Action Items\n\n")
+
+        try ObsidianTodoSyncService.refreshAllTodos(in: ModelContext(container), userDefaults: defaults)
+
+        let rows = try snapshot(in: ModelContext(container))
+        XCTAssertEqual(rows.count, 1, "exactly one of the two rows is released: \(rows.map(\.text))")
+        XCTAssertEqual(rows.first?.id, sharedID)
+
+        try ObsidianTodoSyncService.refreshAllTodos(in: ModelContext(container), userDefaults: defaults)
+
+        XCTAssertEqual(try snapshot(in: ModelContext(container)), [], "the next refresh releases the other")
+    }
+
     // MARK: - Writes into a notes directory that does not exist yet
 
     func testRefreshWritesLegacyTodoIntoMissingNotesDirectory() throws {
@@ -260,6 +343,15 @@ final class ObsidianTodoSyncRefreshTests: XCTestCase {
         let container = try makeContainer()
         let vaultURL = makeScratchVault("todo-refresh")
         let defaults = makeDefaults(vaultURL: vaultURL)
+        try seedSyncedMeetingWithTwoTasks(in: container, vaultURL: vaultURL, defaults: defaults)
+        return (container, vaultURL, defaults)
+    }
+
+    private func seedSyncedMeetingWithTwoTasks(
+        in container: ModelContainer,
+        vaultURL: URL,
+        defaults: UserDefaults
+    ) throws {
         _ = try insertMeeting("Weekly Sync", in: container)
         try writeNote(
             "2025-04-12 Weekly Sync - Notes.md",
@@ -277,7 +369,6 @@ final class ObsidianTodoSyncRefreshTests: XCTestCase {
         )
         try ObsidianTodoSyncService.refreshAllTodos(in: ModelContext(container), userDefaults: defaults)
         XCTAssertEqual(try snapshot(in: ModelContext(container)).map(\.text), ["First task", "Second task"])
-        return (container, vaultURL, defaults)
     }
 
     private func writeGenericFile(vaultURL: URL) throws {
@@ -329,6 +420,24 @@ final class ObsidianTodoSyncRefreshTests: XCTestCase {
         let defaults = makeScratchDefaults(vaultRoot: vaultURL, label: "todo-refresh")
         assertScratchVault(defaults)
         return defaults
+    }
+
+    /// A store file in its own temporary directory, removed when the test ends.
+    private func makeStoreURL() -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("todo-refresh-store-\(UUID().uuidString)", isDirectory: true)
+        TestVaultGuard.assertTemporary(directory, "scratch store")
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return directory.appendingPathComponent("Todos.store")
+    }
+
+    /// A new container on the store file: nothing is served from another
+    /// container's row cache.
+    private func openStore(at url: URL) throws -> ModelContainer {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let schema = Schema([Meeting.self, TodoItem.self])
+        let configuration = ModelConfiguration(schema: schema, url: url)
+        return try ModelContainer(for: schema, configurations: [configuration])
     }
 
     private func makeContainer() throws -> ModelContainer {
