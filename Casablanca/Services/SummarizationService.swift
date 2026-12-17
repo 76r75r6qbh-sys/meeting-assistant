@@ -155,6 +155,10 @@ final class SummarizationService {
     private var condensedPartCache: [CondensedPartKey: CondensedPart] = [:]
     private var condensedPartCacheMeetingID: UUID?
 
+    /// Provider calls `generateStep` made in the current `summarizeWithFacts`,
+    /// for its closing timing line only. Not UI state, so not observed.
+    @ObservationIgnored private var generateStepCallCount = 0
+
     /// How `summarize` obtains its provider. Injectable so the tests can assert what
     /// the call site hands `generate` without reaching a live backend.
     private let providerFactory: () -> LLMProvider
@@ -361,6 +365,20 @@ final class SummarizationService {
             phase = .idle
         }
 
+        let summaryStart = ContinuousClock.now
+        generateStepCallCount = 0
+        var summaryFinished = false
+        defer {
+            let seconds = (ContinuousClock.now - summaryStart).timeInterval
+            Log.summarization.notice(
+                """
+                Summary \(summaryFinished ? "finished" : "failed", privacy: .public) in \
+                \(String(format: "%.1f", seconds), privacy: .public)s after \
+                \(self.generateStepCallCount, privacy: .public) call(s)
+                """
+            )
+        }
+
         // Read once, before the context: the prep shapes every prompt's size.
         let prep = await prepLoader(meeting, userDefaults)
         let aliases = AppPreferences.userNameAliases(in: userDefaults)
@@ -511,6 +529,7 @@ final class SummarizationService {
         if !warnings.isEmpty {
             warningMessage = warnings.joined(separator: " ")
         }
+        summaryFinished = true
         return SummaryOutcome(parsed: parsed, facts: facts, factsSource: factsSource, templateID: template.id)
     }
 
@@ -1178,6 +1197,21 @@ final class SummarizationService {
     ) async throws -> String {
         phase = stepPhase
         try Task.checkCancellation()
+        // One timing line per call, retries included; never the prompt or reply.
+        let callStart = ContinuousClock.now
+        generateStepCallCount += 1
+        var callSucceeded = false
+        defer {
+            let seconds = (ContinuousClock.now - callStart).timeInterval
+            Log.summarization.notice(
+                """
+                Summary step \(Self.stepName(stepPhase), privacy: .public) \
+                \(callSucceeded ? "ok" : "failed", privacy: .public) in \
+                \(String(format: "%.1f", seconds), privacy: .public)s, \
+                prompt \(prompt.count, privacy: .public) chars
+                """
+            )
+        }
         var wasTruncated = false
         let retryPolicy = self.retryPolicy
         let text: String
@@ -1203,7 +1237,22 @@ final class SummarizationService {
         }
         if wasTruncated { outputWasTruncated = true }
         phase = stepPhase
+        callSucceeded = true
         return text
+    }
+
+    /// The step a `generateStep` call belongs to, for its timing line.
+    private static func stepName(_ stepPhase: SummarizationPhase) -> String {
+        switch stepPhase {
+        case .idle: return "idle"
+        case .sending: return "summary"
+        case .condensing(let part, let total): return "map \(part)/\(total)"
+        case .merging(let level): return "merge level \(level)"
+        case .retrying: return "retry"
+        case .parsing: return "parsing"
+        case .repairing: return "repair"
+        case .verifying: return "verification"
+        }
     }
 
     /// A map or merge call: capped output (unless thinking), reasoning tags

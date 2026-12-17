@@ -369,12 +369,16 @@ final class AudioRecordingService {
         // right below.
         mergingMeetingIDs.insert(meeting.id)
         defer { mergingMeetingIDs.remove(meeting.id) }
+        let mergeSegmentsStart = ContinuousClock.now
         let duration = try await mergeSegments(segmentURLs, finalURL)
+        let mergeSegmentsMs = elapsedMilliseconds(since: mergeSegmentsStart)
         // Before the session is deleted: the kept per-source PCM lives in it.
         // If `deleteSession` below throws, the Stop fails and these track WAVs
         // stay beside the recording unrecorded on the meeting; a retried Stop
         // overwrites them (the merger replaces existing files).
+        let mergeTracksStart = ContinuousClock.now
         let tracks = await mergeTracks(segmentURLs, finalURL)
+        let mergeTracksMs = elapsedMilliseconds(since: mergeTracksStart)
         try sessionStore.deleteSession(for: meeting.id)
 
         outputURL = finalURL
@@ -383,7 +387,8 @@ final class AudioRecordingService {
         Log.recording.notice(
             """
             Recording stopped for meeting \(meeting.id.uuidString, privacy: .public): merged \
-            \(segmentURLs.count, privacy: .public) segment(s) into \(finalURL.path, privacy: .public) (\(duration, privacy: .public)s)
+            \(segmentURLs.count, privacy: .public) segment(s) into \(finalURL.path, privacy: .public) (\(duration, privacy: .public)s); \
+            mergeSegments took \(mergeSegmentsMs, privacy: .public) ms, mergeTracks took \(mergeTracksMs, privacy: .public) ms
             """
         )
         return RecordingResult(

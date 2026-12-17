@@ -320,6 +320,7 @@ final class AppModel {
     /// menu bar; the gate turns those later calls into no-ops.
     func bootstrap(modelContext: ModelContext? = nil) async {
         guard bootstrapGate.claim() else { return }
+        let bootstrapStart = ContinuousClock.now
         // First and synchronous: before any suspension point, so an editor that
         // appears while the rest of bootstrap awaits already finds it.
         installRecordingInterruptionHandling()
@@ -333,6 +334,11 @@ final class AppModel {
         registerSentinelCleanup()
         installMeetingStartNotifications()
 
+        // Launch timings, for the one line logged at the end; nil = skipped.
+        var staleProcessingMs: Int?
+        var recordingRecoveryMs: Int?
+        var calendarFetchMs: Int?
+
         // One-shot recovery: meetings left mid-pipeline (`.processing`) by a
         // crash/force-quit would otherwise spin forever. Nothing is running at
         // launch, so downgrade them off `.processing`.
@@ -341,17 +347,25 @@ final class AppModel {
             // Stop) persist through the list view model; give it the context
             // now rather than relying on a view having appeared first.
             meetingListViewModel.setModelContext(modelContext)
+            let staleStart = ContinuousClock.now
             recoverStaleProcessingMeetings(modelContext: modelContext)
+            staleProcessingMs = elapsedMilliseconds(since: staleStart)
             // Then the recording half: session directories a crash left behind,
             // and the meetings stuck in `.recording`/`.pausedRecording` on top
             // of them. Nine orphaned directories and ten stuck meetings had
             // accumulated before this ran at launch.
+            let recordingRecoveryStart = ContinuousClock.now
             await recoverOrphanedRecordingSessions(modelContext: modelContext)
+            recordingRecoveryMs = elapsedMilliseconds(since: recordingRecoveryStart)
         }
 
+        let permissionsStart = ContinuousClock.now
         await permissionsManager.checkAll()
+        let permissionsMs = elapsedMilliseconds(since: permissionsStart)
         if calendarService.authorizationStatus == .fullAccess {
+            let calendarStart = ContinuousClock.now
             await calendarService.fetchUpcomingEvents()
+            calendarFetchMs = elapsedMilliseconds(since: calendarStart)
             calendarService.startMonitoringIfAuthorized()
         }
         // Schedule prompts for whatever is already loaded (fetchUpcomingEvents
@@ -362,6 +376,21 @@ final class AppModel {
         updateTeamsCallMonitoring()
         await applicationsLocationCheck.runOnceIfNeeded()
         updateService.startScheduling()
+        Log.persistence.notice(
+            """
+            Launch bootstrap took \(elapsedMilliseconds(since: bootstrapStart), privacy: .public) ms: \
+            stale-processing recovery \(Self.launchTiming(staleProcessingMs), privacy: .public), \
+            recording-session recovery \(Self.launchTiming(recordingRecoveryMs), privacy: .public), \
+            permissions check \(Self.launchTiming(permissionsMs), privacy: .public), \
+            calendar fetch \(Self.launchTiming(calendarFetchMs), privacy: .public)
+            """
+        )
+    }
+
+    /// One launch step's duration for the bootstrap timing line: `12 ms`, or
+    /// `skipped` when the step did not run (no store, no calendar access).
+    private static func launchTiming(_ milliseconds: Int?) -> String {
+        milliseconds.map { "\($0) ms" } ?? "skipped"
     }
 
     /// Creates the app-lifetime interruption handling and registers it for

@@ -16,6 +16,16 @@ enum Log {
     static let search = Logger(subsystem: subsystem, category: "search")
 }
 
+/// Milliseconds from `start` to `end`, rounded to the nearest whole one, for
+/// timing log lines (`… took 812 ms`). Take `start` with `ContinuousClock.now`,
+/// as the transcription timings do.
+func elapsedMilliseconds(
+    since start: ContinuousClock.Instant,
+    until end: ContinuousClock.Instant = .now
+) -> Int {
+    Int(((end - start) / .milliseconds(1)).rounded())
+}
+
 /// Runs `body`, logging any thrown error at `.warning` instead of propagating it.
 /// Use for best-effort cleanup (removing temp files, closing file handles,
 /// deleting stale sessions) where a failure must not abort the surrounding

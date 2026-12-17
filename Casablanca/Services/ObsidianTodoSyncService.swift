@@ -9,10 +9,27 @@ enum ObsidianTodoSyncService {
         fileManager: FileManager = .default
     ) throws {
         guard AppPreferences.prepTodoStorage(in: userDefaults) == .obsidian else { return }
+        let start = ContinuousClock.now
         try bootstrapLegacyGenericTodos(in: modelContext, userDefaults: userDefaults, fileManager: fileManager)
         // One fetch for the whole refresh: upserts look rows up by id here
         // instead of fetching every TodoItem per task.
         let index = try TodoIndex(modelContext)
+        var meetingsVisited = 0
+        // One line per run, also when a meeting failed, so a slow refresh can
+        // be measured. The counts only observe what the sync already does.
+        defer {
+            let counts = index.counts
+            Log.persistence.notice(
+                """
+                Todo sync took \(elapsedMilliseconds(since: start), privacy: .public) ms: \
+                \(meetingsVisited, privacy: .public) meeting(s), \
+                \(counts.noteFilesRead, privacy: .public) note file(s) read, \
+                \(counts.inserted, privacy: .public) inserted, \
+                \(counts.updated, privacy: .public) updated, \
+                \(counts.deleted, privacy: .public) deleted
+                """
+            )
+        }
         try syncGenericTodos(in: modelContext, index: index, userDefaults: userDefaults, fileManager: fileManager)
 
         // One unreadable or unwritable meeting file must not stop the others
@@ -20,6 +37,7 @@ enum ObsidianTodoSyncService {
         var firstError: Error?
         let meetings = try modelContext.fetch(FetchDescriptor<Meeting>())
         for meeting in meetings {
+            meetingsVisited += 1
             do {
                 try refreshTodos(for: meeting, in: modelContext, index: index, userDefaults: userDefaults, fileManager: fileManager)
             } catch {
@@ -375,6 +393,7 @@ enum ObsidianTodoSyncService {
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
                 continue
             }
+            index.counts.noteFilesRead += 1
             guard !markdown.isEmpty else { continue }
             scannedPaths.insert(url.path)
             let (updatedMarkdown, assignedTasks) = ObsidianTodoMarkdown.assigningMissingTaskIDs(markdown)
@@ -398,14 +417,33 @@ enum ObsidianTodoSyncService {
     /// with the inserts and deletes the refresh makes.
     private final class TodoIndex {
         private(set) var byID: [UUID: TodoItem]
+        /// What the refresh did, for `refreshAllTodos`' timing line only.
+        var counts = SyncCounts()
 
         init(_ modelContext: ModelContext) throws {
             let todos = try modelContext.fetch(FetchDescriptor<TodoItem>())
             byID = Dictionary(todos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         }
 
-        func insert(_ todo: TodoItem) { byID[todo.id] = todo }
-        func remove(_ todo: TodoItem) { byID[todo.id] = nil }
+        func insert(_ todo: TodoItem) {
+            byID[todo.id] = todo
+            counts.inserted += 1
+        }
+
+        func remove(_ todo: TodoItem) {
+            byID[todo.id] = nil
+            counts.deleted += 1
+        }
+    }
+
+    private struct SyncCounts {
+        /// Meeting note files read (prep and notes candidates), empty ones included.
+        var noteFilesRead = 0
+        var inserted = 0
+        /// Existing rows the vault changed: a moved, ticked or re-accepted row,
+        /// or a line edited outside Casablanca.
+        var updated = 0
+        var deleted = 0
     }
 
     private static func upsertTask(
@@ -418,6 +456,11 @@ enum ObsidianTodoSyncService {
         guard let id = task.id else { return }
 
         if let existing = index.byID[id] {
+            // Read before the writes below, only to count the update.
+            let fieldsChange = existing.isCompleted != task.isCompleted
+                || existing.sourceFilePath != sourceFilePath
+                || existing.meeting?.id != meeting?.id
+                || existing.status != .accepted
             existing.isCompleted = task.isCompleted
             existing.sourceFilePath = sourceFilePath
             existing.meeting = meeting
@@ -432,8 +475,10 @@ enum ObsidianTodoSyncService {
                 owner: task.owner, due: task.due, timestamp: task.timestamp, link: task.link
             )
             if existing.text + ObsidianTodoMarkdown.suffix(for: existing) == lineText {
+                if fieldsChange { index.counts.updated += 1 }
                 return
             }
+            index.counts.updated += 1
             // The line was edited outside Casablanca. Two ambiguous cases keep
             // the row's reading: an owner-less row whose text contains ` — `
             // (the parse took its tail for an owner), and an owner the line
