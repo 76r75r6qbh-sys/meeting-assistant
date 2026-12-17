@@ -60,6 +60,9 @@ struct TranscriptionResult {
 
 enum TranscriptionError: LocalizedError {
     case fileNotFound(String)
+    /// The meeting has no recording path, or its file is gone. A sentence of
+    /// its own: `fileNotFound` renders a path.
+    case recordingMissing
     case invalidAudioFormat
     case transcriptionFailed(String)
     case modelNotAvailable(String)
@@ -69,6 +72,8 @@ enum TranscriptionError: LocalizedError {
         switch self {
         case .fileNotFound(let path):
             return "Audio file not found at \(path)"
+        case .recordingMissing:
+            return "The recording for this meeting could not be found."
         case .invalidAudioFormat:
             return "The audio file could not be prepared for transcription."
         case .transcriptionFailed(let reason):
@@ -266,7 +271,7 @@ final class TranscriptionService {
         }
 
         guard let recordingPath = meeting.recordingFileURL else {
-            errorsByMeetingID[meeting.id] = .fileNotFound("No recording file available")
+            errorsByMeetingID[meeting.id] = .recordingMissing
             return
         }
 
@@ -437,7 +442,7 @@ final class TranscriptionService {
                     if reason == .recordingMissing {
                         // Still `.processing`: its open view shows this with
                         // Retry/Skip instead of waiting for a run that never comes.
-                        errorsByMeetingID[meetingID] = .fileNotFound("The recording file is missing")
+                        errorsByMeetingID[meetingID] = .recordingMissing
                     }
                 }
                 continue

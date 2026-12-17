@@ -104,10 +104,34 @@ final class TranscriptionQueueTests: XCTestCase {
 
         // Still `.processing`: its open view needs an error to offer Retry/Skip
         // instead of a screen waiting for a run that will never come.
-        guard case .fileNotFound = service.error(for: fileGone.id) else {
-            return XCTFail("A dropped meeting without its recording reports it, got \(String(describing: service.error(for: fileGone.id)))")
-        }
+        // And says so in a sentence: the Retry/Skip alert shows this text.
+        XCTAssertEqual(
+            service.error(for: fileGone.id)?.localizedDescription,
+            "The recording for this meeting could not be found."
+        )
         XCTAssertNil(service.error(for: next.id))
+    }
+
+    func testAMeetingWithoutARecordingReportsItInASentence() throws {
+        let context = try makeInMemoryModelContext()
+        let meeting = try makeMeeting(titled: "No recording", in: context)
+        meeting.recordingFileURL = nil
+        let service = makeService()
+
+        start(service, meeting, context)
+
+        XCTAssertNil(service.transcribingMeetingID, "nothing to run")
+        XCTAssertEqual(
+            service.error(for: meeting.id)?.localizedDescription,
+            "The recording for this meeting could not be found."
+        )
+    }
+
+    func testAFileNotFoundStillNamesThePath() {
+        XCTAssertEqual(
+            TranscriptionError.fileNotFound("/tmp/x.wav").localizedDescription,
+            "Audio file not found at /tmp/x.wav"
+        )
     }
 
     func testQueuedMeetingWhoseStatusChangedIsDroppedAndTheNextRuns() async throws {
