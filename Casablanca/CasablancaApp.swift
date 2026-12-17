@@ -430,11 +430,7 @@ final class AppModel {
         requeueAttempts: TranscriptionRequeueAttempts = TranscriptionRequeueAttempts(defaults: .standard)
     ) {
         let isAnyPipelineActive = transcriptionService.isTranscribing || summarizationService.isSummarizing
-        // Enum-typed stored properties don't filter reliably in SwiftData
-        // predicates, so fetch all and filter in memory — this is a one-shot at
-        // launch over a small set.
-        guard let all = try? modelContext.fetch(FetchDescriptor<Meeting>()) else { return }
-        let stale = all.filter { $0.status == .processing }
+        let stale = Self.meetingsInProcessing(in: modelContext)
         guard !stale.isEmpty else { return }
 
         var recovered = 0
@@ -481,6 +477,21 @@ final class AppModel {
                 "Re-queued \(requeued.count, privacy: .public) stale .processing meeting(s) for transcription on launch."
             )
         }
+    }
+
+    /// The meetings stuck in `.processing`. Empty when the fetch fails.
+    ///
+    /// Enum-typed stored properties don't filter reliably in SwiftData
+    /// predicates, so fetch all and filter in memory — this is a one-shot at
+    /// launch over a small set. The fetch asks only for the columns the filter
+    /// reads; the transcript, notes and recording path the recovery reads next
+    /// are left to fault in for the few meetings that pass. (On macOS 27.2 the
+    /// SQL SwiftData issues was seen to select every column regardless.)
+    static func meetingsInProcessing(in modelContext: ModelContext) -> [Meeting] {
+        var descriptor = FetchDescriptor<Meeting>()
+        descriptor.propertiesToFetch = [\.id, \.status]
+        guard let all = try? modelContext.fetch(descriptor) else { return [] }
+        return all.filter { $0.status == .processing }
     }
 
     /// Repairs the recording-session directories a crash or force quit left
@@ -571,13 +582,27 @@ final class AppModel {
     /// The meetings SwiftData reports as `.recording`/`.pausedRecording` — the
     /// sessions whose manifest recovery may not delete, because Resume and Stop
     /// both read it.
-    private static func meetingIDsInARecordingStatus(in modelContext: ModelContext) -> Set<UUID> {
-        guard let all = try? modelContext.fetch(FetchDescriptor<Meeting>()) else { return [] }
-        return Set(
-            all
-                .filter { $0.status == .recording || $0.status == .pausedRecording }
-                .map(\.id)
-        )
+    static func meetingIDsInARecordingStatus(in modelContext: ModelContext) -> Set<UUID> {
+        Set(meetingsInARecordingStatus(in: modelContext, excluding: []).map(\.id))
+    }
+
+    /// The meetings in `.recording`/`.pausedRecording`, minus `excludedIDs`.
+    /// Empty when the fetch fails.
+    ///
+    /// Enum-typed stored properties don't filter reliably in SwiftData
+    /// predicates, so filter in memory. The fetch asks only for the two
+    /// columns the filter reads, not every meeting's transcript and speaker
+    /// data.
+    static func meetingsInARecordingStatus(
+        in modelContext: ModelContext,
+        excluding excludedIDs: Set<UUID>
+    ) -> [Meeting] {
+        var descriptor = FetchDescriptor<Meeting>()
+        descriptor.propertiesToFetch = [\.id, \.status]
+        guard let all = try? modelContext.fetch(descriptor) else { return [] }
+        return all.filter {
+            ($0.status == .recording || $0.status == .pausedRecording) && !excludedIDs.contains($0.id)
+        }
     }
 
     /// Applies `PausedRecordingRecovery` to every meeting left in a recording
@@ -589,14 +614,10 @@ final class AppModel {
         modelContext: ModelContext,
         excluding liveMeetingIDs: Set<UUID>
     ) -> [UUID: MeetingStatus] {
-        guard let all = try? modelContext.fetch(FetchDescriptor<Meeting>()) else { return [:] }
-        // Enum-typed stored properties don't filter reliably in SwiftData
-        // predicates, so filter in memory — and narrowing first matters here:
-        // `hasResumableSession` touches the filesystem, which must not happen
-        // once per completed meeting ever recorded.
-        let candidates = all.filter {
-            ($0.status == .recording || $0.status == .pausedRecording) && !liveMeetingIDs.contains($0.id)
-        }
+        // Narrowing first matters here: `hasResumableSession` touches the
+        // filesystem, which must not happen once per completed meeting ever
+        // recorded.
+        let candidates = Self.meetingsInARecordingStatus(in: modelContext, excluding: liveMeetingIDs)
         guard !candidates.isEmpty else { return [:] }
 
         var changes: [UUID: MeetingStatus] = [:]

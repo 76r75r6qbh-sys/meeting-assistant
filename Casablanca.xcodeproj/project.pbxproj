@@ -250,6 +250,7 @@
 		A83C80018AF2D1867913487B /* UpdateServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBD4139757289B0A6DC1F05C /* UpdateServiceTests.swift */; };
 		A8FA62DBB7CD4046DD1FCC81 /* UpdateLaunchHousekeeping.swift in Sources */ = {isa = PBXBuildFile; fileRef = BEDC99ABCEE1E1DF4190DB03 /* UpdateLaunchHousekeeping.swift */; };
 		AACD71C8C2C46990F3D87FAA /* ApplicationsLocationCheckTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E98B9080F7BB0E7584B66D54 /* ApplicationsLocationCheckTests.swift */; };
+		AC75076AA74196FEF444750A /* PartialMeetingFetchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFF22D5D3EB766F9862DB7DA /* PartialMeetingFetchTests.swift */; };
 		ACPS0001 /* AudioClipPlayerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACPS0101 /* AudioClipPlayerTests.swift */; };
 		ACPS0002 /* AudioClipPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACPS0102 /* AudioClipPlayer.swift */; };
 		ACPS0003 /* SpeakerSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACPS0103 /* SpeakerSettingsSection.swift */; };
@@ -670,6 +671,7 @@
 		CD4071FFF8E4FA74C28CCA52 /* PipelineSummaryRequestTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CasablancaTests/PipelineSummaryRequestTests.swift; sourceTree = SOURCE_ROOT; };
 		CDE45252DEB27EB25A550D4D /* TranscriptionTimingReportTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TranscriptionTimingReportTests.swift; sourceTree = "<group>"; };
 		CE1A651EBC4C04A50173199E /* LLMProviderCapabilityTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CasablancaTests/LLM/LLMProviderCapabilityTests.swift; sourceTree = SOURCE_ROOT; };
+		CFF22D5D3EB766F9862DB7DA /* PartialMeetingFetchTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CasablancaTests/PartialMeetingFetchTests.swift; sourceTree = SOURCE_ROOT; };
 		CHAT0101 /* LLMPromptSupport.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LLMPromptSupport.swift; sourceTree = "<group>"; };
 		CHAT0102 /* MeetingChatService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingChatService.swift; sourceTree = "<group>"; };
 		CHAT0103 /* MeetingChatTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingChatTab.swift; sourceTree = "<group>"; };
@@ -1279,6 +1281,7 @@
 				DE7A3EE5781FA432B83F7159 /* StringContentTests.swift */,
 				EE824703CC5E495CD61FC5B4 /* DecodedSpeakerDataTests.swift */,
 				7492A202352910CF50FED082 /* ObsidianTodoSyncRefreshTests.swift */,
+				CFF22D5D3EB766F9862DB7DA /* PartialMeetingFetchTests.swift */,
 			);
 			path = CasablancaTests;
 			sourceTree = "<group>";
@@ -1888,6 +1891,7 @@
 				7E98432342F001A35C6186FD /* StringContentTests.swift in Sources */,
 				46C5A6727F87AC2A1D8C0E8F /* DecodedSpeakerDataTests.swift in Sources */,
 				B8CF6C42BAE46B8E25E3D88D /* ObsidianTodoSyncRefreshTests.swift in Sources */,
+				AC75076AA74196FEF444750A /* PartialMeetingFetchTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

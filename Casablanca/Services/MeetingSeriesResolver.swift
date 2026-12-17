@@ -71,7 +71,11 @@ enum MeetingSeriesResolver {
         // title with a calendar meeting should not be linked to it).
         let key = normalizedTitle(meeting.title)
         guard !key.isEmpty else { return [] }
-        let descriptor = FetchDescriptor<Meeting>()
+        // Every meeting passes through this filter, so ask only for the columns
+        // it and the callers' date ordering read; transcripts and speaker data
+        // are left to fault in if a caller touches them on the meeting it keeps.
+        var descriptor = FetchDescriptor<Meeting>()
+        descriptor.propertiesToFetch = [\.id, \.title, \.date, \.calendarEventID]
         let all = (try? context.fetch(descriptor)) ?? []
         return all.filter { candidate in
             let id = candidate.calendarEventID
