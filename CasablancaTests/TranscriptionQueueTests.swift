@@ -1,0 +1,435 @@
+import SwiftData
+import XCTest
+@testable import Casablanca
+
+/// One WhisperKit instance means one transcription at a time. A meeting asked
+/// for while another one genuinely runs used to be refused, and nothing started
+/// it later: 2 of 6 recordings in one day were never transcribed. These tests
+/// pin the queue that replaces the refusal — FIFO, validated at dequeue, with a
+/// per-meeting cancel and per-meeting errors. Whisper and the pipeline are
+/// replaced through the service's DEBUG seams; the queue itself is production
+/// code.
+@MainActor
+final class TranscriptionQueueTests: XCTestCase {
+
+    private var temporaryFiles: [URL] = []
+
+    override func tearDown() {
+        for url in temporaryFiles {
+            try? FileManager.default.removeItem(at: url)
+        }
+        temporaryFiles = []
+        super.tearDown()
+    }
+
+    // MARK: - Queueing
+
+    func testSecondMeetingIsQueuedNotRefusedAndNoErrorIsSet() async throws {
+        let context = try makeInMemoryModelContext()
+        let running = try makeMeeting(titled: "Sprint Review", in: context)
+        let waiting = try makeMeeting(titled: "Retro", in: context)
+        let service = makeService()
+        service.pipelineOverrideForTesting = makeFakePipeline()
+
+        let gate = Gate()
+        let decoded = EventLog()
+        service.transcribeOverrideForTesting = { url, _ in
+            decoded.append(url.lastPathComponent)
+            await gate.wait()
+            return makeResult(text: "hello")
+        }
+
+        start(service, running, context)
+        start(service, waiting, context)
+
+        XCTAssertEqual(service.transcribingMeetingID, running.id, "The live run keeps the service")
+        XCTAssertEqual(service.queuedMeetingIDs, [waiting.id], "The second meeting waits its turn")
+        XCTAssertTrue(service.isQueued(waiting.id))
+        XCTAssertFalse(service.isQueued(running.id), "The running meeting is not also queued")
+        XCTAssertNil(service.error(for: waiting.id), "Waiting is not a failure")
+        XCTAssertNil(service.error(for: running.id))
+
+        gate.open()
+        await service.waitForBackgroundWorkForTesting()
+
+        XCTAssertEqual(decoded.events.count, 2, "The queued meeting was transcribed after all")
+        XCTAssertEqual(service.queuedMeetingIDs, [])
+        XCTAssertNil(service.transcribingMeetingID)
+    }
+
+    func testQueuedMeetingsRunInFIFOOrderAndADuplicateRequestIsIgnored() async throws {
+        let context = try makeInMemoryModelContext()
+        let first = try makeMeeting(titled: "First", in: context)
+        let second = try makeMeeting(titled: "Second", in: context)
+        let third = try makeMeeting(titled: "Third", in: context)
+        let service = makeService()
+        service.pipelineOverrideForTesting = makeFakePipeline()
+
+        let gate = Gate()
+        let decoded = EventLog()
+        let names = fileNames([first: "first", second: "second", third: "third"])
+        service.transcribeOverrideForTesting = { url, _ in
+            decoded.append(names[url.lastPathComponent] ?? "?")
+            await gate.wait()
+            return makeResult(text: "hello")
+        }
+
+        start(service, first, context)
+        start(service, second, context)
+        start(service, third, context)
+        // A re-appearing view for a meeting that is already waiting.
+        start(service, second, context)
+
+        XCTAssertEqual(service.queuedMeetingIDs, [second.id, third.id], "FIFO, and no duplicate entry")
+
+        gate.open()
+        await service.waitForBackgroundWorkForTesting()
+
+        XCTAssertEqual(decoded.events, ["first", "second", "third"], "Each one ran once, in request order")
+        XCTAssertEqual(service.lastCompletedMeetingID, third.id)
+        XCTAssertNil(service.transcribingMeetingID)
+    }
+
+    // MARK: - Validation at dequeue
+
+    func testQueuedMeetingWhoseRecordingIsGoneIsDroppedAndTheNextRuns() async throws {
+        let context = try makeInMemoryModelContext()
+        let running = try makeMeeting(titled: "Running", in: context)
+        let fileGone = try makeMeeting(titled: "File gone", in: context)
+        let next = try makeMeeting(titled: "Next", in: context)
+
+        try await assertDequeueSkips(fileGone, thenRuns: next, after: running, in: context) {
+            try FileManager.default.removeItem(atPath: fileGone.recordingFileURL ?? "")
+        }
+    }
+
+    func testQueuedMeetingWhoseStatusChangedIsDroppedAndTheNextRuns() async throws {
+        let context = try makeInMemoryModelContext()
+        let running = try makeMeeting(titled: "Running", in: context)
+        let skipped = try makeMeeting(titled: "Skipped", in: context)
+        let next = try makeMeeting(titled: "Next", in: context)
+
+        try await assertDequeueSkips(skipped, thenRuns: next, after: running, in: context) {
+            // "Skip Transcription" elsewhere, while it waited.
+            skipped.status = .completed
+        }
+    }
+
+    func testQueuedMeetingThatWasDeletedIsDroppedAndTheNextRuns() async throws {
+        let context = try makeInMemoryModelContext()
+        let running = try makeMeeting(titled: "Running", in: context)
+        let deleted = try makeMeeting(titled: "Deleted", in: context)
+        let next = try makeMeeting(titled: "Next", in: context)
+
+        try await assertDequeueSkips(deleted, thenRuns: next, after: running, in: context) {
+            context.delete(deleted)
+            try context.save()
+        }
+    }
+
+    // MARK: - Per-meeting cancel
+
+    func testCancellingAQueuedMeetingLeavesTheRunningOneUntouched() async throws {
+        let context = try makeInMemoryModelContext()
+        let running = try makeMeeting(titled: "Running", in: context)
+        let waiting = try makeMeeting(titled: "Waiting", in: context)
+        let service = makeService()
+        service.pipelineOverrideForTesting = makeFakePipeline()
+
+        let gate = Gate()
+        let decoded = EventLog()
+        let cancellationSeen = Flag()
+        let names = fileNames([running: "running", waiting: "waiting"])
+        service.transcribeOverrideForTesting = { url, _ in
+            decoded.append(names[url.lastPathComponent] ?? "?")
+            await gate.wait()
+            cancellationSeen.set(Task.isCancelled)
+            return makeResult(text: "hello")
+        }
+
+        start(service, running, context)
+        start(service, waiting, context)
+        service.cancel(meetingID: waiting.id)
+
+        XCTAssertEqual(service.queuedMeetingIDs, [], "The cancelled meeting left the queue")
+        XCTAssertEqual(service.transcribingMeetingID, running.id, "The running meeting kept going")
+
+        gate.open()
+        await service.waitForBackgroundWorkForTesting()
+
+        XCTAssertFalse(cancellationSeen.value, "The running decode was never cancelled")
+        XCTAssertEqual(decoded.events, ["running"], "The cancelled meeting never ran")
+        XCTAssertEqual(service.lastCompletedMeetingID, running.id)
+    }
+
+    func testCancellingTheRunningMeetingStartsTheNextQueuedOne() async throws {
+        let context = try makeInMemoryModelContext()
+        let running = try makeMeeting(titled: "Running", in: context)
+        let waiting = try makeMeeting(titled: "Waiting", in: context)
+        let service = makeService()
+        service.pipelineOverrideForTesting = makeFakePipeline()
+
+        let decoded = EventLog()
+        let names = fileNames([running: "running", waiting: "waiting"])
+        service.transcribeOverrideForTesting = { url, _ in
+            let name = names[url.lastPathComponent] ?? "?"
+            decoded.append("\(name) started")
+            if name == "running" {
+                do {
+                    try await Task.sleep(nanoseconds: 60_000_000_000)
+                } catch {
+                    decoded.append("running unwound")
+                    throw error
+                }
+            }
+            decoded.append("\(name) finished")
+            return makeResult(text: "hello")
+        }
+
+        start(service, running, context)
+        start(service, waiting, context)
+        service.cancel(meetingID: running.id)
+
+        await service.waitForBackgroundWorkForTesting()
+
+        XCTAssertEqual(
+            decoded.events,
+            ["running started", "running unwound", "waiting started", "waiting finished"],
+            "The cancelled run unwinds, then the queued meeting runs"
+        )
+        XCTAssertEqual(service.lastCompletedMeetingID, waiting.id)
+        XCTAssertNil(service.error(for: running.id), "Cancel is user intent, not a failure")
+        XCTAssertEqual(service.queuedMeetingIDs, [])
+    }
+
+    // MARK: - Per-meeting errors
+
+    func testAnErrorStaysWithItsMeetingAcrossAnotherMeetingsRun() async throws {
+        let context = try makeInMemoryModelContext()
+        let failing = try makeMeeting(titled: "Failing", in: context)
+        let other = try makeMeeting(titled: "Other", in: context)
+        let service = makeService()
+        service.pipelineOverrideForTesting = makeFakePipeline()
+
+        let gate = Gate()
+        let names = fileNames([failing: "failing", other: "other"])
+        service.transcribeOverrideForTesting = { url, _ in
+            await gate.wait()
+            if names[url.lastPathComponent] == "failing" {
+                throw TranscriptionError.invalidAudioFormat
+            }
+            return makeResult(text: "hello")
+        }
+
+        start(service, failing, context)
+        start(service, other, context)
+        gate.open()
+        await service.waitForBackgroundWorkForTesting()
+
+        XCTAssertEqual(service.lastCompletedMeetingID, other.id, "The other meeting's run started and ended")
+        guard case .invalidAudioFormat = service.error(for: failing.id) else {
+            return XCTFail("The failure belongs to its meeting, got \(String(describing: service.error(for: failing.id)))")
+        }
+        XCTAssertNil(service.error(for: other.id), "The other meeting never inherits it")
+
+        service.clearError(for: failing.id)
+        XCTAssertNil(service.error(for: failing.id))
+    }
+
+    // MARK: - Waiting copy (pure)
+
+    func testWaitingMessageWithOneMeetingQueuedHasNoPosition() {
+        let id = UUID()
+        XCTAssertEqual(
+            TranscriptionQueueCopy.waitingMessage(for: id, in: [id]),
+            "Waiting for another transcription to finish"
+        )
+    }
+
+    func testWaitingMessageWithSeveralQueuedShowsThePosition() {
+        let ids = [UUID(), UUID(), UUID()]
+        XCTAssertEqual(
+            TranscriptionQueueCopy.waitingMessage(for: ids[1], in: ids),
+            "Waiting for another transcription to finish (2 of 3 in queue)"
+        )
+    }
+
+    func testWaitingMessageIsNilForAMeetingNotQueued() {
+        XCTAssertNil(TranscriptionQueueCopy.waitingMessage(for: UUID(), in: [UUID()]))
+    }
+
+    // MARK: - Dequeue check (pure)
+
+    func testDequeueCheckStartsAProcessingMeetingWithItsRecording() {
+        XCTAssertEqual(
+            QueuedTranscriptionCheck.verdict(meetingExists: true, status: .processing, recordingFileExists: true),
+            .start
+        )
+    }
+
+    func testDequeueCheckDropsWhatCanNoLongerRun() {
+        XCTAssertEqual(
+            QueuedTranscriptionCheck.verdict(meetingExists: false, status: nil, recordingFileExists: false),
+            .drop(.meetingDeleted)
+        )
+        XCTAssertEqual(
+            QueuedTranscriptionCheck.verdict(meetingExists: true, status: .completed, recordingFileExists: true),
+            .drop(.noLongerProcessing)
+        )
+        XCTAssertEqual(
+            QueuedTranscriptionCheck.verdict(meetingExists: true, status: .processing, recordingFileExists: false),
+            .drop(.recordingMissing)
+        )
+    }
+
+    // MARK: - Helpers
+
+    /// Runs `running`, queues `skipped` then `next`, applies `invalidate` while
+    /// they wait, and checks that `skipped` is passed over for `next`.
+    private func assertDequeueSkips(
+        _ skipped: Meeting,
+        thenRuns next: Meeting,
+        after running: Meeting,
+        in context: ModelContext,
+        invalidate: () throws -> Void,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let service = makeService()
+        service.pipelineOverrideForTesting = makeFakePipeline()
+        let gate = Gate()
+        let decoded = EventLog()
+        let names = fileNames([running: "running", skipped: "skipped", next: "next"])
+        let nextID = next.id
+        service.transcribeOverrideForTesting = { url, _ in
+            decoded.append(names[url.lastPathComponent] ?? "?")
+            await gate.wait()
+            return makeResult(text: "hello")
+        }
+
+        start(service, running, context)
+        start(service, skipped, context)
+        start(service, next, context)
+        try invalidate()
+
+        gate.open()
+        await service.waitForBackgroundWorkForTesting()
+
+        XCTAssertEqual(decoded.events, ["running", "next"], "The invalid entry was skipped", file: file, line: line)
+        XCTAssertEqual(service.lastCompletedMeetingID, nextID, file: file, line: line)
+        XCTAssertEqual(service.queuedMeetingIDs, [], file: file, line: line)
+    }
+
+    private func makeService() -> TranscriptionService {
+        TranscriptionService(
+            sleepPreventer: QueueTestSleepPreventer(),
+            memoryPressureMonitor: QueueTestMemoryPressureMonitor()
+        )
+    }
+
+    /// A `.processing` meeting — what every caller sets before asking — with a
+    /// recording file that really exists, which the dequeue check looks for.
+    private func makeMeeting(titled title: String, in context: ModelContext) throws -> Meeting {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("casablanca-queue-\(UUID().uuidString).wav")
+        try Data("not really audio".utf8).write(to: url)
+        temporaryFiles.append(url)
+        let meeting = Meeting(title: title, date: Date(timeIntervalSince1970: 1_700_000_000))
+        meeting.recordingFileURL = url.path
+        meeting.status = .processing
+        context.insert(meeting)
+        return meeting
+    }
+
+    /// Recording file name → a short label, so a fake decode can report which
+    /// meeting it is running for.
+    private func fileNames(_ labels: [Meeting: String]) -> [String: String] {
+        var result: [String: String] = [:]
+        for (meeting, label) in labels {
+            if let path = meeting.recordingFileURL {
+                result[URL(fileURLWithPath: path).lastPathComponent] = label
+            }
+        }
+        return result
+    }
+
+    private func makeFakePipeline() -> PostTranscriptionPipeline {
+        PostTranscriptionPipeline(
+            correctTerminology: { transcript, _, _ in transcript },
+            saveTranscript: { _, _ in URL(fileURLWithPath: "/dev/null") },
+            export: { _ in },
+            compress: { url in url },
+            defaults: UserDefaults(suiteName: "transcription-queue-\(UUID().uuidString)")!
+        )
+    }
+
+    private func start(_ service: TranscriptionService, _ meeting: Meeting, _ context: ModelContext) {
+        service.transcribeInBackground(
+            meeting: meeting,
+            modelContext: context,
+            terminologyService: TerminologyService(),
+            exportReporter: nil
+        )
+    }
+
+    private func makeInMemoryModelContext() throws -> ModelContext {
+        let schema = Schema([Meeting.self, TodoItem.self])
+        let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: schema, configurations: [configuration])
+        return ModelContext(container)
+    }
+}
+
+private func makeResult(text: String) -> TranscriptionResult {
+    TranscriptionResult(
+        segments: [TranscriptSegment(startTime: 0, endTime: 1, text: text)],
+        fullText: text,
+        duration: 1
+    )
+}
+
+@MainActor
+private final class EventLog {
+    private(set) var events: [String] = []
+    func append(_ event: String) { events.append(event) }
+}
+
+@MainActor
+private final class Flag {
+    private(set) var value = false
+    func set(_ newValue: Bool) { value = newValue }
+}
+
+/// Holds a fake transcription open until the test releases it.
+private actor Gate {
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+    private var isOpen = false
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { continuations.append($0) }
+    }
+
+    func openNow() {
+        isOpen = true
+        let waiting = continuations
+        continuations = []
+        for continuation in waiting { continuation.resume() }
+    }
+}
+
+extension Gate {
+    nonisolated func open() {
+        Task { await self.openNow() }
+    }
+}
+
+private final class QueueTestSleepPreventer: SleepPreventing {
+    func begin(reason: String) -> SleepPreventionToken {
+        SleepPreventionToken {}
+    }
+}
+
+private final class QueueTestMemoryPressureMonitor: MemoryPressureMonitoring {
+    func start(handler: @escaping @Sendable () -> Void) {}
+}

@@ -343,6 +343,46 @@ enum StaleProcessingRecovery {
     }
 }
 
+/// Pure launch-time decision taken BEFORE `StaleProcessingRecovery`: a stale
+/// `.processing` meeting whose recording is still on disk and was never
+/// transcribed is most likely one the app quit on while it waited or ran. It
+/// stays `.processing` and goes back into the transcription queue — once per
+/// meeting ever, so a recording that takes the app down cannot do so on every
+/// launch. Everything else goes through `StaleProcessingRecovery` unchanged.
+enum StaleProcessingRequeue {
+    static func shouldRequeue(hasRecordingFile: Bool, hasTranscript: Bool, alreadyAttempted: Bool) -> Bool {
+        hasRecordingFile && !hasTranscript && !alreadyAttempted
+    }
+}
+
+/// The meetings `StaleProcessingRequeue` has already put back in the queue at
+/// some launch, persisted so "once ever" survives a crash in that very run.
+struct TranscriptionRequeueAttempts {
+    static let defaultsKey = "transcriptionRequeueAttemptedMeetingIDs"
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+    }
+
+    func hasAttempted(_ meetingID: UUID) -> Bool {
+        storedIDs.contains(meetingID.uuidString)
+    }
+
+    func markAttempted(_ meetingID: UUID) {
+        let id = meetingID.uuidString
+        var ids = storedIDs
+        guard !ids.contains(id) else { return }
+        ids.append(id)
+        defaults.set(ids, forKey: Self.defaultsKey)
+    }
+
+    private var storedIDs: [String] {
+        defaults.stringArray(forKey: Self.defaultsKey) ?? []
+    }
+}
+
 /// Pure, testable launch-time recovery decision for a meeting the app left in a
 /// recording status. Nothing can be recording while the app boots, so a
 /// `.recording` meeting is by definition stale, and a `.pausedRecording` one is

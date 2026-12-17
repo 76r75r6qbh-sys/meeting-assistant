@@ -64,10 +64,6 @@ enum TranscriptionError: LocalizedError {
     case transcriptionFailed(String)
     case modelNotAvailable(String)
     case cancelled
-    /// A start was refused because a different meeting is mid-transcription.
-    /// Refusing silently would leave the refused meeting stuck on `.processing`
-    /// with a progress bar for a run that does not exist, so this is surfaced.
-    case anotherTranscriptionInProgress(meetingTitle: String)
 
     var errorDescription: String? {
         switch self {
@@ -81,8 +77,6 @@ enum TranscriptionError: LocalizedError {
             return "Whisper model '\(model)' is not available. It may still be downloading."
         case .cancelled:
             return "Transcription was cancelled."
-        case .anotherTranscriptionInProgress(let meetingTitle):
-            return "Another meeting (\(meetingTitle)) is still being transcribed. Try again when it finishes."
         }
     }
 }
@@ -120,10 +114,16 @@ final class TranscriptionService {
     /// return from the view's own task.
     private(set) var lastCompletedMeetingID: UUID?
 
-    /// What ended the last background run, or nil if it ended cleanly or was
-    /// cancelled. The run outlives the view that started it, so the error has to
-    /// live here for a view to be able to offer Retry at all.
-    private(set) var lastError: TranscriptionError?
+    /// Meetings waiting for the running one to finish, oldest first. WhisperKit
+    /// is one instance, so a meeting asked for while another genuinely runs
+    /// waits here instead of being refused; each run that ends starts the next.
+    private(set) var queuedMeetingIDs: [UUID] = []
+
+    /// What ended each meeting's last background run; absent if it ended
+    /// cleanly or was cancelled. The run outlives the view that started it, so
+    /// the error has to live here for a view to be able to offer Retry at all —
+    /// and per meeting, so one meeting's run never clears or shows another's.
+    private var errorsByMeetingID: [UUID: TranscriptionError] = [:]
 
     /// Supported transcription languages
     static let supportedLanguages: [(id: String, name: String)] = [
@@ -153,9 +153,8 @@ final class TranscriptionService {
     /// kept decoding — and coming back started a SECOND transcription on the same
     /// WhisperKit instance.
     private var backgroundTask: Task<Void, Never>?
-    /// Title of the meeting in `transcribingMeetingID`, kept so a refused start
-    /// can name what is blocking it without reaching back into the model.
-    private var transcribingMeetingTitle = ""
+    /// What a queued meeting needs to start once its turn comes, by meeting id.
+    private var queuedRequests: [UUID: QueuedRequest] = [:]
     /// Monotonic id for the run in `backgroundTask`. A cancelled run can still be
     /// unwinding after its replacement has started; the id is how the unwinding
     /// one knows the state it is about to clear is no longer its own.
@@ -220,11 +219,10 @@ final class TranscriptionService {
     /// - anything, while a cancelled run is only *unwinding* ⇒ the new run waits
     ///   for the predecessor and then starts, so Retry-straight-after-Cancel
     ///   works (one WhisperKit instance, so the two must not overlap);
-    /// - a DIFFERENT meeting while one genuinely runs ⇒ refused, and the refusal
-    ///   is surfaced as `lastError`. Callers flip the meeting to `.processing`
-    ///   before calling (NotesEditorView after Stop, ContentView's "Transcribe"),
-    ///   so a silent refusal would leave it spinning on a run that never exists.
-    ///   Queueing would need a queue no caller in the app has a use for.
+    /// - a DIFFERENT meeting while one genuinely runs ⇒ queued (once; a repeat
+    ///   request for a queued meeting is ignored). Callers flip the meeting to
+    ///   `.processing` before calling (NotesEditorView after Stop, ContentView's
+    ///   "Transcribe"), and the run that is going starts it when it ends.
     func transcribeInBackground(
         meeting: Meeting,
         modelContext: ModelContext,
@@ -232,30 +230,51 @@ final class TranscriptionService {
         exportReporter: ExportStatusCenter?
     ) {
         // A cancelled predecessor is not competing for the model, it is leaving;
-        // the new run below waits it out rather than being refused.
+        // the new run below waits it out rather than being queued.
         let windingDownPredecessor = isWindingDown ? backgroundTask : nil
+        let isAnotherRunGoing = transcribingMeetingID != nil && windingDownPredecessor == nil
 
-        if let runningID = transcribingMeetingID, windingDownPredecessor == nil {
-            if runningID == meeting.id {
+        if isAnotherRunGoing {
+            if transcribingMeetingID == meeting.id {
                 Log.transcription.notice("second run ignored: this meeting is already transcribing")
-            } else {
-                Log.transcription.notice("second run ignored: another meeting is transcribing")
-                lastError = .anotherTranscriptionInProgress(meetingTitle: transcribingMeetingTitle)
+                return
             }
-            return
+            if isQueued(meeting.id) {
+                Log.transcription.notice("second request ignored: this meeting is already queued")
+                return
+            }
         }
 
         guard let recordingPath = meeting.recordingFileURL else {
-            lastError = .fileNotFound("No recording file available")
+            errorsByMeetingID[meeting.id] = .fileNotFound("No recording file available")
             return
         }
+
+        if isAnotherRunGoing {
+            // Superseded by this request: a stale alert must not sit on top of
+            // the waiting state.
+            errorsByMeetingID[meeting.id] = nil
+            queuedMeetingIDs.append(meeting.id)
+            queuedRequests[meeting.id] = QueuedRequest(
+                modelContext: modelContext,
+                terminologyService: terminologyService,
+                exportReporter: exportReporter
+            )
+            Log.transcription.notice(
+                "queued for transcription behind the running meeting; \(self.queuedMeetingIDs.count, privacy: .public) waiting"
+            )
+            return
+        }
+
         let fileURL = URL(fileURLWithPath: recordingPath)
+        // Only reachable for a queued meeting while a cancelled run winds down:
+        // it starts now, so it must not start a second time from the queue.
+        removeFromQueue(meeting.id)
 
         // Marked busy synchronously so a near-simultaneous re-trigger (a view
         // re-appearing) hits the guard above before the task even starts.
         transcribingMeetingID = meeting.id
-        transcribingMeetingTitle = meeting.title
-        lastError = nil
+        errorsByMeetingID[meeting.id] = nil
         // Cleared so a re-transcription of the SAME meeting is still a change an
         // observer can see when it finishes.
         lastCompletedMeetingID = nil
@@ -278,8 +297,11 @@ final class TranscriptionService {
             self.beginSleepPrevention()
             defer {
                 self.endSleepPrevention()
+                // Only the CURRENT run drains the queue: a cancelled run unwinding
+                // after its replacement started leaves that to the replacement.
                 if self.currentRunID == runID {
                     self.transcribingMeetingID = nil
+                    self.startNextQueuedMeeting()
                 }
             }
             if let windingDownPredecessor {
@@ -301,7 +323,7 @@ final class TranscriptionService {
             } catch {
                 // Cancellation is user intent, not a failure — never surface it.
                 guard !Task.isCancelled, !(error is CancellationError) else { return }
-                self.lastError = (error as? TranscriptionError)
+                self.errorsByMeetingID[meetingID] = (error as? TranscriptionError)
                     ?? .transcriptionFailed(error.localizedDescription)
             }
         }
@@ -332,10 +354,77 @@ final class TranscriptionService {
         )
     }
 
-    /// Dismisses the error a failed background run left behind, so a view's
-    /// alert can be closed (and the run retried).
-    func clearError() {
-        lastError = nil
+    /// What a queued meeting was asked with, kept until its turn comes.
+    private struct QueuedRequest {
+        let modelContext: ModelContext
+        let terminologyService: TerminologyService
+        let exportReporter: ExportStatusCenter?
+    }
+
+    func isQueued(_ meetingID: UUID) -> Bool {
+        queuedMeetingIDs.contains(meetingID)
+    }
+
+    private func removeFromQueue(_ meetingID: UUID) {
+        queuedMeetingIDs.removeAll { $0 == meetingID }
+        queuedRequests[meetingID] = nil
+    }
+
+    /// Starts the oldest queued meeting that can still run. Time passes in the
+    /// queue, so each one is checked again first; one that can no longer run is
+    /// dropped and the next one is tried.
+    private func startNextQueuedMeeting() {
+        while let meetingID = queuedMeetingIDs.first {
+            let request = queuedRequests[meetingID]
+            removeFromQueue(meetingID)
+            guard let request else { continue }
+
+            let meeting = Self.fetchMeeting(id: meetingID, in: request.modelContext)
+            let recordingFileExists = meeting?.recordingFileURL
+                .map { FileManager.default.fileExists(atPath: $0) } ?? false
+            let verdict = QueuedTranscriptionCheck.verdict(
+                meetingExists: meeting != nil,
+                status: meeting?.status,
+                recordingFileExists: recordingFileExists
+            )
+            guard case .start = verdict, let meeting else {
+                if case .drop(let reason) = verdict {
+                    Log.transcription.notice(
+                        "dropped a queued transcription: \(reason.rawValue, privacy: .public)"
+                    )
+                }
+                continue
+            }
+            Log.transcription.notice("starting the next queued transcription")
+            transcribeInBackground(
+                meeting: meeting,
+                modelContext: request.modelContext,
+                terminologyService: request.terminologyService,
+                exportReporter: request.exportReporter
+            )
+            return
+        }
+    }
+
+    private static func fetchMeeting(id: UUID, in modelContext: ModelContext) -> Meeting? {
+        let descriptor = FetchDescriptor<Meeting>(predicate: #Predicate { $0.id == id })
+        do {
+            return try modelContext.fetch(descriptor).first
+        } catch {
+            Log.transcription.error("fetching a queued meeting failed: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// The error `meetingID`'s last background run ended with, if any.
+    func error(for meetingID: UUID) -> TranscriptionError? {
+        errorsByMeetingID[meetingID]
+    }
+
+    /// Dismisses the error a failed background run left on `meetingID`, so its
+    /// view's alert can be closed (and the run retried).
+    func clearError(for meetingID: UUID) {
+        errorsByMeetingID[meetingID] = nil
     }
 
     /// The transcription step of `transcribeInBackground`, isolated so the tests
@@ -457,6 +546,19 @@ final class TranscriptionService {
         Log.transcription.notice("transcription cancelled")
     }
 
+    /// Cancels `meetingID`'s transcription only: a queued meeting leaves the
+    /// queue and the running one carries on; the running meeting is cancelled
+    /// as `cancel()` does, and the next queued meeting then starts.
+    func cancel(meetingID: UUID) {
+        if isQueued(meetingID) {
+            removeFromQueue(meetingID)
+            Log.transcription.notice("queued transcription cancelled")
+            return
+        }
+        guard transcribingMeetingID == meetingID else { return }
+        cancel()
+    }
+
     // MARK: - Test Seams
 
 #if DEBUG
@@ -481,9 +583,14 @@ final class TranscriptionService {
     /// can make a billed LLM call.
     var pipelineOverrideForTesting: PostTranscriptionPipeline?
 
-    /// Lets a test await the service-owned background run instead of polling.
+    /// Lets a test await the service-owned background run — and every queued
+    /// run it starts in turn — instead of polling.
     func waitForBackgroundWorkForTesting() async {
-        await backgroundTask?.value
+        while let task = backgroundTask {
+            let runID = currentRunID
+            await task.value
+            if currentRunID == runID { return }
+        }
     }
 #endif
 

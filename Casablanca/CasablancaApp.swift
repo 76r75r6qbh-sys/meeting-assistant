@@ -416,7 +416,14 @@ final class AppModel {
     /// per `StaleProcessingRecovery` so they stop spinning and the detail view
     /// surfaces a Retry. Pipeline-active guard means it's safe to call any time,
     /// though at launch nothing should be running yet.
-    private func recoverStaleProcessingMeetings(modelContext: ModelContext) {
+    ///
+    /// First, though, a stale meeting with its recording and no transcript is
+    /// put back in the transcription queue (once per meeting ever, per
+    /// `StaleProcessingRequeue`) instead of being downgraded.
+    private func recoverStaleProcessingMeetings(
+        modelContext: ModelContext,
+        requeueAttempts: TranscriptionRequeueAttempts = TranscriptionRequeueAttempts(defaults: .standard)
+    ) {
         let isAnyPipelineActive = transcriptionService.isTranscribing || summarizationService.isSummarizing
         // Enum-typed stored properties don't filter reliably in SwiftData
         // predicates, so fetch all and filter in memory — this is a one-shot at
@@ -426,8 +433,18 @@ final class AppModel {
         guard !stale.isEmpty else { return }
 
         var recovered = 0
+        var requeued: [Meeting] = []
         for meeting in stale {
             let hasTranscript = meeting.transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            let hasRecordingFile = meeting.recordingFileURL.map { FileManager.default.fileExists(atPath: $0) } ?? false
+            if StaleProcessingRequeue.shouldRequeue(
+                hasRecordingFile: hasRecordingFile,
+                hasTranscript: hasTranscript,
+                alreadyAttempted: requeueAttempts.hasAttempted(meeting.id)
+            ) {
+                requeued.append(meeting)
+                continue
+            }
             let hasUserNotes = !meeting.userNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if let newStatus = StaleProcessingRecovery.recoveredStatus(
                 currentStatus: meeting.status,
@@ -442,6 +459,22 @@ final class AppModel {
         if recovered > 0 {
             try? modelContext.save()
             Log.persistence.notice("Recovered \(recovered) stale .processing meeting(s) on launch.")
+        }
+        for meeting in requeued {
+            // Persisted BEFORE enqueueing: if this recording takes the app down
+            // again, the next launch must not try it a second time.
+            requeueAttempts.markAttempted(meeting.id)
+            transcriptionService.transcribeInBackground(
+                meeting: meeting,
+                modelContext: modelContext,
+                terminologyService: terminologyService,
+                exportReporter: exportStatusCenter
+            )
+        }
+        if !requeued.isEmpty {
+            Log.persistence.notice(
+                "Re-queued \(requeued.count, privacy: .public) stale .processing meeting(s) for transcription on launch."
+            )
         }
     }
 
@@ -687,9 +720,12 @@ final class AppModel {
             terminologyService: terminologyService,
             exportReporter: exportStatusCenter
         )
+        let isQueued = transcriptionService.isQueued(meeting.id)
         autoRecordNotifier.post(
             title: notificationTitle ?? "Recording stopped — \(meeting.title)",
-            body: notificationTitle == nil ? "Transcribing now." : "“\(meeting.title)” is being transcribed."
+            body: notificationTitle == nil
+                ? (isQueued ? "Queued for transcription." : "Transcribing now.")
+                : "“\(meeting.title)” is being transcribed."
         )
     }
 

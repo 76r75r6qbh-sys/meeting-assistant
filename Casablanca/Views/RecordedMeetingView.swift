@@ -307,15 +307,16 @@ struct RecordedMeetingView: View {
 
     /// True while this meeting is the one actively transcribing. Transcription is
     /// app-wide and ordinarily runs in TranscriptionView, but the meeting carries
-    /// `.processing` for its duration, so we scope by that + the service flag.
+    /// `.processing` for its duration, so we scope by that + the service's
+    /// running meeting (a queued meeting is `.processing` too, but not running).
     private var isTranscribingThisMeeting: Bool {
-        transcriptionService.isTranscribing && meeting.status == .processing
+        transcriptionService.transcribingMeetingID == meeting.id && meeting.status == .processing
     }
 
     private func cancelActiveStage() {
         switch pipelinePresentation.stage {
         case .transcribing:
-            transcriptionService.cancel()
+            transcriptionService.cancel(meetingID: meeting.id)
         case .summarizing:
             summarizationService.cancelBackgroundWork()
         default:

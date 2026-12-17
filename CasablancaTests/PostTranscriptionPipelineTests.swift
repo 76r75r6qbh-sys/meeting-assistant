@@ -1030,17 +1030,21 @@ final class PostTranscriptionPipelineTests: XCTestCase {
         XCTAssertEqual(pipelineRuns.events, ["pipeline"], "…and the pipeline runs once, not twice")
         XCTAssertNil(service.transcribingMeetingID, "The run clears itself on the way out")
         XCTAssertEqual(service.lastCompletedMeetingID, meeting.id, "A clean run reports the meeting it finished")
-        XCTAssertNil(service.lastError, "A no-op re-trigger is not an error: that run is genuinely showing")
+        XCTAssertNil(service.error(for: meeting.id), "A no-op re-trigger is not an error: that run is genuinely showing")
     }
 
-    /// The refusal that would otherwise be invisible. Callers flip the meeting to
-    /// `.processing` *before* calling (NotesEditorView after Stop, ContentView's
-    /// "Transcribe"), so a silent refusal leaves it spinning on a run that does
-    /// not exist, with `.task` unable to re-fire and Cancel disabled.
-    func testRejectedRunForAnotherMeetingSurfacesAnError() async throws {
+    /// A different meeting asked for while one runs used to be refused, and
+    /// nothing started it later. Callers flip the meeting to `.processing`
+    /// *before* calling, so it was left spinning on a run that never existed.
+    /// It now waits in the service's queue and runs when the first one ends.
+    func testRunForAnotherMeetingIsQueuedAndRunsWhenTheFirstEnds() async throws {
         let context = try makeInMemoryModelContext()
         let running = makeMeeting(titled: "Sprint Review", in: context)
-        let refused = makeMeeting(titled: "Retro", in: context)
+        let queued = makeMeeting(titled: "Retro", in: context)
+        let queuedRecording = try makeTemporaryWAV()
+        defer { try? FileManager.default.removeItem(at: queuedRecording) }
+        queued.recordingFileURL = queuedRecording.path
+        queued.status = .processing
         let service = makeService()
         service.pipelineOverrideForTesting = makeFakePipeline(log: EventLog())
 
@@ -1053,28 +1057,17 @@ final class PostTranscriptionPipelineTests: XCTestCase {
         }
 
         start(service, running, context)
-        start(service, refused, context)
+        start(service, queued, context)
 
         XCTAssertEqual(service.transcribingMeetingID, running.id, "The live run keeps the service")
-        guard case .anotherTranscriptionInProgress(let blockingTitle) = service.lastError else {
-            return XCTFail("A refused start must surface an error, got \(String(describing: service.lastError))")
-        }
-        XCTAssertEqual(blockingTitle, "Sprint Review", "The error names what is blocking the start")
-        XCTAssertEqual(
-            service.lastError?.localizedDescription,
-            "Another meeting (Sprint Review) is still being transcribed. Try again when it finishes.",
-            "The alert has to read as an instruction, not as a failure"
-        )
+        XCTAssertEqual(service.queuedMeetingIDs, [queued.id], "The second meeting is queued, not refused")
+        XCTAssertNil(service.error(for: queued.id), "Waiting in the queue is not an error")
 
         gate.open()
         await service.waitForBackgroundWorkForTesting()
 
-        XCTAssertEqual(runs.value, 1, "The refused meeting never started a decode of its own")
-        XCTAssertEqual(
-            service.lastCompletedMeetingID,
-            running.id,
-            "Only the run that was already going completes"
-        )
+        XCTAssertEqual(runs.value, 2, "The queued meeting got a decode of its own once the first ended")
+        XCTAssertEqual(service.lastCompletedMeetingID, queued.id, "The queued run completes last")
     }
 
     /// Retry straight after Cancel. `cancel()` leaves `transcribingMeetingID` set
@@ -1120,7 +1113,7 @@ final class PostTranscriptionPipelineTests: XCTestCase {
         XCTAssertEqual(decodes.value, 2, "The restart really ran; it was not swallowed as a duplicate")
         XCTAssertEqual(service.lastCompletedMeetingID, meeting.id)
         XCTAssertNil(service.transcribingMeetingID)
-        XCTAssertNil(service.lastError, "Neither the cancel nor the restart is a failure")
+        XCTAssertNil(service.error(for: meeting.id), "Neither the cancel nor the restart is a failure")
     }
 
     func testCancelStopsBackgroundTask() async throws {
@@ -1159,7 +1152,7 @@ final class PostTranscriptionPipelineTests: XCTestCase {
         XCTAssertEqual(pipelineRuns.events, [], "A cancelled run never reaches the pipeline")
         XCTAssertNil(service.transcribingMeetingID, "Cancel ends the service-owned run")
         XCTAssertNil(service.lastCompletedMeetingID, "A cancelled run never completes the pipeline")
-        XCTAssertNil(service.lastError, "Cancel is user intent, not a failure to surface")
+        XCTAssertNil(service.error(for: meeting.id), "Cancel is user intent, not a failure to surface")
         XCTAssertNil(meeting.transcript, "A cancelled run writes no transcript")
     }
 

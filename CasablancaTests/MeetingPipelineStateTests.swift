@@ -321,6 +321,52 @@ final class MeetingPipelineStateTests: XCTestCase {
         ), .completed)
     }
 
+    // MARK: - Stale .processing re-queue at launch (pure)
+
+    func testStaleMeetingWithRecordingAndNoTranscriptIsRequeued() {
+        XCTAssertTrue(StaleProcessingRequeue.shouldRequeue(
+            hasRecordingFile: true, hasTranscript: false, alreadyAttempted: false
+        ))
+    }
+
+    func testStaleMeetingWithATranscriptGoesThroughRecovery() {
+        XCTAssertFalse(StaleProcessingRequeue.shouldRequeue(
+            hasRecordingFile: true, hasTranscript: true, alreadyAttempted: false
+        ))
+    }
+
+    func testStaleMeetingWithoutItsRecordingGoesThroughRecovery() {
+        XCTAssertFalse(StaleProcessingRequeue.shouldRequeue(
+            hasRecordingFile: false, hasTranscript: false, alreadyAttempted: false
+        ))
+    }
+
+    func testStaleMeetingAlreadyRequeuedOnceGoesThroughRecovery() {
+        // A recording that crashes the app on every attempt must not crash it
+        // on every launch too.
+        XCTAssertFalse(StaleProcessingRequeue.shouldRequeue(
+            hasRecordingFile: true, hasTranscript: false, alreadyAttempted: true
+        ))
+    }
+
+    func testRequeueAttemptsArePersistedPerMeeting() throws {
+        let suiteName = "requeue-attempts-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let attempted = UUID()
+        let other = UUID()
+
+        TranscriptionRequeueAttempts(defaults: defaults).markAttempted(attempted)
+
+        let reloaded = TranscriptionRequeueAttempts(defaults: defaults)
+        XCTAssertTrue(reloaded.hasAttempted(attempted), "The attempt survives into the next launch")
+        XCTAssertFalse(reloaded.hasAttempted(other))
+        XCTAssertEqual(
+            defaults.stringArray(forKey: "transcriptionRequeueAttemptedMeetingIDs"),
+            [attempted.uuidString]
+        )
+    }
+
     // MARK: - Stuck recording/paused recovery (pure)
 
     func testPausedMeetingWithoutSessionBecomesNotesOnly() {
