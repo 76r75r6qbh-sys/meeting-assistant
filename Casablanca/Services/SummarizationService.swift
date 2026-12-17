@@ -269,8 +269,10 @@ final class SummarizationService {
     /// One summary runs at a time. A request for another meeting while one
     /// runs waits in `pendingMeetingIDs` and starts when the running one ends
     /// (succeeded, failed or cancelled); a request for the meeting that is
-    /// already running or waiting is ignored. This one is the user's own
-    /// (Summarize, Retry, Regenerate, the detail view's fallback).
+    /// already running is ignored. This one is the user's own (Summarize,
+    /// Retry, Regenerate, a template pick): for a meeting that already waits
+    /// it does not queue a second entry but makes the waiting one explicit,
+    /// with this request's template.
     func summarizeInBackground(meeting: Meeting, modelContext: ModelContext, templateID: String? = nil) {
         request(meeting: meeting, modelContext: modelContext, templateID: templateID, isAutomatic: false)
     }
@@ -311,6 +313,18 @@ final class SummarizationService {
             pending: pendingMeetingIDs
         )
         switch decision {
+        case .ignore(.alreadyPending) where !isAutomatic:
+            // The user asked for this meeting while its entry waits: the entry
+            // becomes theirs (never re-checked against the automatic trigger)
+            // and takes the template they chose, keeping an earlier pick when
+            // this request names none.
+            let earlierTemplateID = pendingRequests[meeting.id]?.templateID
+            pendingRequests[meeting.id] = PendingRequest(
+                modelContext: modelContext,
+                templateID: templateID ?? earlierTemplateID,
+                isAutomatic: false
+            )
+            Log.summarization.notice("a waiting summary was asked for explicitly; it keeps its place in the queue")
         case .ignore(let reason):
             Log.summarization.notice("summary request ignored: \(reason.rawValue, privacy: .public)")
         case .enqueue:
@@ -1569,11 +1583,14 @@ final class SummarizationService {
     }
 
     /// Cancels `meetingID`'s summary: the running one is stopped (the next
-    /// pending meeting then starts), a pending one is taken out of the queue.
+    /// pending meeting then starts) and a pending one is taken out of the
+    /// queue. Both can hold at once (Retry while a cancelled run unwinds), and
+    /// then both go.
     func cancel(meetingID: UUID) {
         if summarizingMeetingID == meetingID {
             backgroundTask?.cancel()
-        } else if isPending(meetingID) {
+        }
+        if isPending(meetingID) {
             pendingMeetingIDs.removeAll { $0 == meetingID }
             pendingRequests[meetingID] = nil
             Log.summarization.notice("cancelled a pending summary")

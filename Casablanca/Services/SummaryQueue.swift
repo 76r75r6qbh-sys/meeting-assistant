@@ -51,3 +51,25 @@ enum PendingSummaryCheck {
         return .start
     }
 }
+
+/// What a meeting whose summary waits behind another meeting's says, in the
+/// words of the transcription queue's `TranscriptionQueueCopy.waiting`.
+enum SummaryQueueCopy {
+    static let waiting = "Waiting for another summary to finish"
+}
+
+/// Which of its four states the Summary tab shows. A summary waiting its turn
+/// replaces the tab's content the way a running one does, so a Summarize
+/// that was queued is never mistaken for one that did nothing.
+enum SummaryTabContent: Equatable {
+    case generating
+    case waiting
+    case summary
+    case empty
+
+    static func decide(isSummarizing: Bool, isWaiting: Bool, hasSummary: Bool) -> SummaryTabContent {
+        if isSummarizing { return .generating }
+        if isWaiting { return .waiting }
+        return hasSummary ? .summary : .empty
+    }
+}

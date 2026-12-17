@@ -95,6 +95,10 @@ struct ProcessingStatusCard: View {
                         .font(.subheadline)
                         .foregroundStyle(Color.textTertiary)
                     Spacer()
+                    // Queued behind another meeting's summary: it can be taken out.
+                    if presentation.canCancelWaitingSummary {
+                        cancelButton
+                    }
                 }
             } else {
                 HStack(spacing: CasaSpace.sm) {

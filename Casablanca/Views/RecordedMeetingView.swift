@@ -168,7 +168,10 @@ struct RecordedMeetingView: View {
 
             // Above the tab switch, so it shows on the Transcript tab where
             // speakers are renamed as well as on the Summary tab.
-            if summaryOffer.offerRegenerateSummary(for: meeting, isSummarizing: summarizationService.isSummarizing) {
+            if summaryOffer.offerRegenerateSummary(
+                for: meeting,
+                isSummarizing: isSummarizingThisMeeting || isSummaryWaitingThisMeeting
+            ) {
                 SummaryRegenerationBanner(
                     canRegenerate: canSummarize,
                     onRegenerate: regenerateSummaryWithNames,
@@ -203,6 +206,7 @@ struct RecordedMeetingView: View {
                 MeetingSummaryTab(
                     meeting: meeting,
                     isSummarizing: isSummarizingThisMeeting,
+                    isWaiting: isSummaryWaitingThisMeeting,
                     statusMessage: summarizationService.statusMessage,
                     canSummarize: canSummarize,
                     onSummarize: {
@@ -293,6 +297,7 @@ struct RecordedMeetingView: View {
             isThisMeetingTranscribing: isTranscribingThisMeeting,
             transcriptionProgress: transcriptionProgressOfThisMeeting,
             isSummarizingThisMeeting: isSummarizingThisMeeting,
+            isSummaryWaitingThisMeeting: isSummaryWaitingThisMeeting,
             summarizationPhase: summarizationService.phase,
             summarizationStartedAt: summarizationService.summarizationStartedAt,
             summarizationError: summarizationService.error(for: meeting.id),
@@ -373,9 +378,13 @@ struct RecordedMeetingView: View {
             Button {
                 summarizationService.summarizeInBackground(meeting: meeting, modelContext: modelContext)
             } label: {
-                Label("Summarize", systemImage: isSummarizingThisMeeting ? "hourglass" : "sparkles")
+                Label(
+                    "Summarize",
+                    systemImage: isSummarizingThisMeeting || isSummaryWaitingThisMeeting ? "hourglass" : "sparkles"
+                )
             }
-            .disabled(!canSummarize || summarizationService.isSummarizing)
+            // Another meeting's summary does not turn this off: a request then waits its turn.
+            .disabled(!canSummarize || isSummarizingThisMeeting || isSummaryWaitingThisMeeting)
         case .export:
             Button {
                 exportMeeting()
@@ -431,6 +440,11 @@ struct RecordedMeetingView: View {
     /// not show this one's "generating…" state.
     private var isSummarizingThisMeeting: Bool {
         summarizationService.isSummarizing(meeting.id)
+    }
+
+    /// True while this meeting's summary waits for another meeting's to end.
+    private var isSummaryWaitingThisMeeting: Bool {
+        summarizationService.isPending(meeting.id)
     }
 
     /// Show the pipeline card whenever a stage is active, there's an error to

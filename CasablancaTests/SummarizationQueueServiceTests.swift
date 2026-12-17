@@ -98,6 +98,70 @@ final class SummarizationQueueServiceTests: XCTestCase {
         }
     }
 
+    /// Summarize, a template pick, Regenerate or Retry for a meeting whose
+    /// automatic summary waits makes that entry the user's own: it is no
+    /// longer re-checked (so not dropped as "no longer needed") and runs with
+    /// the chosen template. An automatic request never downgrades an explicit one.
+    func testAnExplicitRequestUpgradesAPendingAutomaticOne() async throws {
+        for automaticFirst in [true, false] {
+            let context = try makeContext()
+            let first = makeMeeting("First", in: context)
+            let second = makeMeeting("Second", in: context)
+            let probe = Probe()
+            let harness = makeService(probe: probe, outcomes: [.success(summaryReply)]) {
+                guard let service = probe.service, service.summarizingMeetingID == first.id else { return }
+                if automaticFirst {
+                    service.requestAutomaticSummary(meeting: second, modelContext: context)
+                    service.summarizeInBackground(meeting: second, modelContext: context, templateID: "workshop")
+                } else {
+                    service.summarizeInBackground(meeting: second, modelContext: context, templateID: "workshop")
+                    service.requestAutomaticSummary(meeting: second, modelContext: context)
+                }
+                probe.pendingAtGenerate.append(service.pendingMeetingIDs)
+                // Would make a still-automatic entry "no longer needed".
+                second.summary = "# Written meanwhile"
+            }
+            harness.defaults.set(true, forKey: AppPreferenceKey.autoSummarizeAfterTranscription)
+
+            harness.service.summarizeInBackground(meeting: first, modelContext: context)
+            try await waitUntilIdle(harness.service)
+
+            XCTAssertEqual(probe.pendingAtGenerate.first, [second.id], "still one entry for the meeting")
+            XCTAssertEqual(harness.stub.calls.count, 2, "the explicit request is not dropped (automaticFirst: \(automaticFirst))")
+            XCTAssertNotEqual(second.summary, "# Written meanwhile")
+            XCTAssertEqual(second.summaryTemplateID, "workshop", "it runs with the chosen template")
+            XCTAssertEqual(harness.preventer.active, 0)
+        }
+    }
+
+    /// Cancel, Retry while the cancelled run unwinds, Cancel again: the retry
+    /// waiting behind the unwinding run is cancelled too.
+    func testCancelAfterRetryAfterCancelAlsoDropsTheQueuedRetry() async throws {
+        let context = try makeContext()
+        let meeting = makeMeeting("Twice cancelled", in: context)
+        let probe = Probe()
+        let harness = makeService(
+            probe: probe,
+            outcomes: [.failure(CancellationError()), .success(summaryReply)]
+        ) {
+            guard let service = probe.service, probe.runningAtGenerate.isEmpty else { return }
+            probe.runningAtGenerate.append(service.summarizingMeetingID)
+            service.cancel(meetingID: meeting.id)
+            service.summarizeInBackground(meeting: meeting, modelContext: context)
+            probe.flags.append([service.isPending(meeting.id)])
+            service.cancel(meetingID: meeting.id)
+            probe.flags.append([service.isPending(meeting.id)])
+        }
+
+        harness.service.summarizeInBackground(meeting: meeting, modelContext: context)
+        try await waitUntilIdle(harness.service)
+
+        XCTAssertEqual(probe.flags, [[true], [false]], "the retry waited, then the second cancel removed it")
+        XCTAssertEqual(harness.stub.calls.count, 1, "the cancelled retry never reaches the provider")
+        XCTAssertNil(meeting.summary)
+        XCTAssertEqual(harness.preventer.active, 0)
+    }
+
     func testAPendingRequestForADeletedMeetingIsDropped() async throws {
         let context = try makeContext()
         let first = makeMeeting("First", in: context)

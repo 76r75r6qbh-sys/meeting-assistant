@@ -79,6 +79,10 @@ struct MeetingPipelinePresentation {
     /// nil, so this guards `isSummarizePending` against false positives.
     private let isSummarizingThisMeeting: Bool
 
+    /// This meeting's summary waits in the service's queue behind another
+    /// meeting's (and is not running itself).
+    private let isSummaryWaiting: Bool
+
     /// `retrying` attempt info, surfaced from the summarization phase, so the UI
     /// can show "Retrying (2/3)…" without re-reading the service.
     let retryAttempt: (attempt: Int, maxAttempts: Int)?
@@ -96,6 +100,7 @@ struct MeetingPipelinePresentation {
         transcriptionProgress: Double,
         // Summarization (service is app-wide; scope by meeting id)
         isSummarizingThisMeeting: Bool,
+        isSummaryWaitingThisMeeting: Bool = false,
         summarizationPhase: SummarizationService.SummarizationPhase,
         summarizationStartedAt: Date?,
         summarizationError: String?,
@@ -114,6 +119,7 @@ struct MeetingPipelinePresentation {
         self.autoSummarize = autoSummarize
         self.autoExport = autoExport
         self.isSummarizingThisMeeting = isSummarizingThisMeeting
+        self.isSummaryWaiting = isSummaryWaitingThisMeeting && !isSummarizingThisMeeting
         self.summarizationPhase = isSummarizingThisMeeting ? summarizationPhase : nil
         self.summarizationProviderName = summarizationProviderName
 
@@ -131,6 +137,7 @@ struct MeetingPipelinePresentation {
             isThisMeetingTranscribing: isThisMeetingTranscribing,
             transcriptionProgress: transcriptionProgress,
             isSummarizingThisMeeting: isSummarizingThisMeeting,
+            isSummaryWaiting: isSummaryWaitingThisMeeting,
             summarizationStartedAt: summarizationStartedAt,
             summarizationError: summarizationError,
             autoExportFailure: autoExportFailure,
@@ -147,6 +154,9 @@ struct MeetingPipelinePresentation {
     /// Priority order, most-active first:
     /// 1. Live transcription for this meeting.
     /// 2. Live summarization for this meeting.
+    /// 2a. This meeting's summary waits behind another meeting's: a quiet
+    ///     pending summarize stage the user can cancel. It outranks an old
+    ///     error and an existing summary (a Retry or Regenerate is waiting).
     /// 3. A summarization error (failed summarize).
     /// 4. An auto-export failure (failed export).
     /// 5. A stale `.processing` meeting with nothing running → treated as a
@@ -160,6 +170,7 @@ struct MeetingPipelinePresentation {
         isThisMeetingTranscribing: Bool,
         transcriptionProgress: Double,
         isSummarizingThisMeeting: Bool,
+        isSummaryWaiting: Bool,
         summarizationStartedAt: Date?,
         summarizationError: String?,
         autoExportFailure: AutoExportFailure?,
@@ -175,6 +186,10 @@ struct MeetingPipelinePresentation {
 
         if isSummarizingThisMeeting {
             return .summarizing(startedAt: summarizationStartedAt)
+        }
+
+        if isSummaryWaiting {
+            return .summarizing(startedAt: nil)
         }
 
         if let message = summarizationError {
@@ -231,6 +246,12 @@ struct MeetingPipelinePresentation {
         return false
     }
 
+    /// The pending summarize stage is a queued request (not only the armed
+    /// automatic one), so the card offers Cancel for it.
+    var canCancelWaitingSummary: Bool {
+        isSummaryWaiting && isSummarizePending
+    }
+
     /// Index of the stage currently in flight (or failed), for chip rendering.
     private var activeKind: PipelineStageKind? {
         switch stage {
@@ -274,6 +295,9 @@ struct MeetingPipelinePresentation {
         case .transcribing:
             return "Transcribing…"
         case .summarizing:
+            if isSummaryWaiting {
+                return SummaryQueueCopy.waiting
+            }
             if isSummarizePending {
                 return "Waiting to summarize…"
             }

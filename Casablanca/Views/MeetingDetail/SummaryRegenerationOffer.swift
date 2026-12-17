@@ -21,8 +21,8 @@ struct SummaryRegenerationOffer: Equatable {
     }
 
     /// Whether the banner shows for `meeting`: offered, the meeting has a
-    /// summary to replace, and no summary is running (the service runs one at
-    /// a time and ignores a second request).
+    /// summary to replace, and no summary of this meeting is running or
+    /// waiting (that one reads the renamed transcript when its turn comes).
     func offerRegenerateSummary(for meeting: Meeting, isSummarizing: Bool) -> Bool {
         offeredMeetingIDs.contains(meeting.id) && Self.hasSummary(meeting) && !isSummarizing
     }

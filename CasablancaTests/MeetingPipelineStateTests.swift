@@ -8,6 +8,7 @@ final class MeetingPipelineStateTests: XCTestCase {
         isThisMeetingTranscribing: Bool = false,
         transcriptionProgress: Double = 0,
         isSummarizingThisMeeting: Bool = false,
+        isSummaryWaitingThisMeeting: Bool = false,
         summarizationPhase: SummarizationService.SummarizationPhase = .idle,
         summarizationStartedAt: Date? = nil,
         summarizationError: String? = nil,
@@ -24,6 +25,7 @@ final class MeetingPipelineStateTests: XCTestCase {
             isThisMeetingTranscribing: isThisMeetingTranscribing,
             transcriptionProgress: transcriptionProgress,
             isSummarizingThisMeeting: isSummarizingThisMeeting,
+            isSummaryWaitingThisMeeting: isSummaryWaitingThisMeeting,
             summarizationPhase: summarizationPhase,
             summarizationStartedAt: summarizationStartedAt,
             summarizationError: summarizationError,
@@ -185,6 +187,53 @@ final class MeetingPipelineStateTests: XCTestCase {
         // there's no active stage and no error → treated as done (card hidden).
         let p = make(meetingStatus: .completed, hasTranscript: true, hasSummary: false, autoSummarize: false)
         XCTAssertEqual(p.stage, .done)
+    }
+
+    // MARK: - Summary waiting for another meeting's summary
+
+    func testAWaitingSummaryIsAQuietCancellableSummarizeStage() {
+        // Another meeting's run is live: its phase and start time must not leak in.
+        let p = make(
+            isSummaryWaitingThisMeeting: true,
+            summarizationPhase: .retrying(attempt: 2, maxAttempts: 3),
+            summarizationStartedAt: Date(),
+            hasSummary: false,
+            autoSummarize: false
+        )
+        XCTAssertEqual(p.stage, .summarizing(startedAt: nil))
+        XCTAssertTrue(p.isActive, "the card shows")
+        XCTAssertTrue(p.isSummarizePending, "no spinner")
+        XCTAssertTrue(p.canCancelWaitingSummary)
+        XCTAssertEqual(p.statusText, "Waiting for another summary to finish")
+        XCTAssertEqual(p.chipState(for: .summarize), .pending)
+    }
+
+    func testAWaitingRegenerateShowsEvenWithASummaryAndAnOldError() {
+        let p = make(isSummaryWaitingThisMeeting: true, summarizationError: "old", hasSummary: true)
+        XCTAssertEqual(p.stage, .summarizing(startedAt: nil))
+        XCTAssertEqual(p.statusText, SummaryQueueCopy.waiting)
+    }
+
+    func testTheArmedAutoSummaryIsNotCancellable() {
+        let p = make(hasTranscript: true, hasSummary: false, autoSummarize: true)
+        XCTAssertTrue(p.isSummarizePending)
+        XCTAssertFalse(p.canCancelWaitingSummary, "nothing is queued, so there is nothing to cancel")
+        XCTAssertEqual(p.statusText, "Waiting to summarize…")
+    }
+
+    func testRunningTakesPriorityOverWaiting() {
+        let started = Date()
+        let p = make(isSummarizingThisMeeting: true, isSummaryWaitingThisMeeting: true, summarizationStartedAt: started)
+        XCTAssertEqual(p.stage, .summarizing(startedAt: started))
+        XCTAssertFalse(p.canCancelWaitingSummary)
+    }
+
+    func testSummaryTabContent() {
+        XCTAssertEqual(SummaryTabContent.decide(isSummarizing: true, isWaiting: true, hasSummary: true), .generating)
+        XCTAssertEqual(SummaryTabContent.decide(isSummarizing: false, isWaiting: true, hasSummary: true), .waiting)
+        XCTAssertEqual(SummaryTabContent.decide(isSummarizing: false, isWaiting: true, hasSummary: false), .waiting)
+        XCTAssertEqual(SummaryTabContent.decide(isSummarizing: false, isWaiting: false, hasSummary: true), .summary)
+        XCTAssertEqual(SummaryTabContent.decide(isSummarizing: false, isWaiting: false, hasSummary: false), .empty)
     }
 
     // MARK: - Retrying surfaces
