@@ -295,14 +295,22 @@ final class TranscriptionOptionsBuilderTests: XCTestCase {
 
     // MARK: - Prompt terms
 
-    func testPromptTermsKeyDefaultTrueAndOverridable() {
+    func testPromptTermsKeyDefaultFalseAndOverridable() {
         XCTAssertEqual(TranscriptionOptionsBuilder.Key.promptTerms, "whisperPromptTerms")
 
+        // Off by default: the prompt shares the window with the transcript and
+        // was measured to remove words.
         let byDefault = TranscriptionOptionsBuilder.resolve(language: "nl", defaults: defaults)
-        XCTAssertTrue(byDefault.promptTermsEnabled)
+        XCTAssertFalse(byDefault.promptTermsEnabled)
         XCTAssertNil(byDefault.decoding.promptTokens)
-        XCTAssertTrue(byDefault.summaryLine.contains("promptTerms=true"), byDefault.summaryLine)
+        XCTAssertTrue(byDefault.summaryLine.contains("promptTerms=false"), byDefault.summaryLine)
         XCTAssertTrue(byDefault.summaryLine.contains("promptTokens=0"), byDefault.summaryLine)
+
+        // `-whisperPromptTerms YES` on the command line arrives as a string.
+        defaults.set("YES", forKey: TranscriptionOptionsBuilder.Key.promptTerms)
+        let on = TranscriptionOptionsBuilder.resolve(language: "nl", defaults: defaults)
+        XCTAssertTrue(on.promptTermsEnabled)
+        XCTAssertTrue(on.summaryLine.contains("promptTerms=true"), on.summaryLine)
 
         defaults.set("NO", forKey: TranscriptionOptionsBuilder.Key.promptTerms)
         let off = TranscriptionOptionsBuilder.resolve(language: "nl", defaults: defaults)

@@ -6,9 +6,13 @@ import Foundation
 /// Whisper conditions each window on "previous text" tokens (`<|startofprev|>`
 /// … ). Feeding it the canonical spellings ("Lorem, IpS, Zenith") biases the
 /// decoder towards them at the source, before the dictionary pass ever runs.
-/// The cost is Whisper's well-known prompt hallucination: on a window with no
-/// speech it may emit the prompt itself as the transcript. `isPromptEcho`
-/// catches those segments so they can be dropped.
+///
+/// Off by default (`TranscriptionOptionsBuilder.Key.promptTerms`), because it
+/// is not free. The prompt takes token positions the transcript needs (see
+/// `windowTokenBudget`), and even a 47-token prompt was measured to remove
+/// about 22 % of a meeting's words. There is also Whisper's well-known prompt
+/// hallucination: on a window with no speech it may emit the prompt itself as
+/// the transcript. `isPromptEcho` catches those segments so they can be dropped.
 enum WhisperPromptBuilder {
     /// Positions one 30-second window has for the prompt, the
     /// start-of-transcript tokens and the transcript together.
@@ -32,10 +36,13 @@ enum WhisperPromptBuilder {
     /// WhisperKit bump.
     static let whisperKitPromptCeiling = 111
 
-    /// The prompt length the app sends unless `whisperPromptTokenLimit`
-    /// overrides it: small enough to leave most of `windowTokenBudget` to the
-    /// transcript, which needs about 109 tokens per window on average.
-    /// Measured value, see docs/transcription-benchmarks.md.
+    /// The prompt limit used when the prompt is switched on
+    /// (`-whisperPromptTerms YES`) and `whisperPromptTokenLimit` does not
+    /// override it. It leaves most of `windowTokenBudget` to the transcript,
+    /// which needs about 109 tokens per window on average, but it is not a
+    /// recommended setting: on `openai_whisper-large-v3` it still cost about
+    /// 22 % of the words of a 44-minute Dutch meeting. Measured value, see
+    /// docs/transcription-benchmarks.md.
     static let defaultPromptTokenLimit = 48
 
     /// Canonical forms in list order, deduplicated case-insensitively (the

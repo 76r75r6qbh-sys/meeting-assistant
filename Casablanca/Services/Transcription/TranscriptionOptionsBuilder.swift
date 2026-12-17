@@ -91,9 +91,14 @@ struct TranscriptionOptionsBuilder {
         static let silentChunkEnergy = "whisperSilentChunkEnergy"
         static let logProbThreshold = "whisperLogProbThreshold"
         static let compressionRatioThreshold = "whisperCompressionRatioThreshold"
-        /// Feed the terminology list to Whisper as prompt tokens (default on;
-        /// only takes effect when terminology correction is on and the list
-        /// is non-empty). `-whisperPromptTerms NO` A/Bs it.
+        /// Feed the terminology list to Whisper as prompt tokens (only takes
+        /// effect when terminology correction is on and the list is
+        /// non-empty). Default off: the prompt shares the window's token
+        /// positions with the transcript and was measured to remove words
+        /// (see docs/transcription-benchmarks.md, "Model and prompt
+        /// measurements, 2026-12-17"). The terminology pass after
+        /// transcription still corrects spellings. `-whisperPromptTerms YES`
+        /// A/Bs it.
         static let promptTerms = "whisperPromptTerms"
         /// The most tokens the terminology prompt may take (default
         /// `WhisperPromptBuilder.defaultPromptTokenLimit`, clamped to
@@ -132,7 +137,8 @@ struct TranscriptionOptionsBuilder {
     private static let defaultEncoderCompute: MLComputeUnits = .cpuAndNeuralEngine
     private static let defaultDecoderCompute: MLComputeUnits = .cpuAndNeuralEngine
     private static let defaultPrefillCompute: MLComputeUnits = .cpuOnly
-    private static let defaultPromptTerms = true
+    /// Measured 2026-12-17: the prompt removes words; see `Key.promptTerms`.
+    private static let defaultPromptTerms = false
 
     /// Everything one transcription run needs, plus a one-line description of it
     /// for the log so a timing report can be tied back to the settings that
