@@ -275,6 +275,92 @@ final class TranscriptionQueueTests: XCTestCase {
         XCTAssertNil(service.error(for: failing.id))
     }
 
+    // MARK: - Launch re-queue
+
+    /// Quit with A transcribing and B, C queued; relaunch: all three go back
+    /// in the queue and A starts. Quit again while A still runs. Only A's run
+    /// started, so only A has spent its one re-queue: the next launch
+    /// re-queues B and C and sends A through the ordinary recovery.
+    func testALaunchReQueueIsSpentOnlyByTheMeetingWhoseRunStarted() async throws {
+        let context = try makeInMemoryModelContext()
+        let first = try makeMeeting(titled: "A", in: context)
+        let second = try makeMeeting(titled: "B", in: context)
+        let third = try makeMeeting(titled: "C", in: context)
+        try context.save()
+        let defaults = makeScratchDefaults(label: "launch-requeue")
+        let attempts = TranscriptionRequeueAttempts(defaults: defaults)
+
+        let firstGate = Gate()
+        let firstLaunch = makeService()
+        firstLaunch.pipelineOverrideForTesting = makeFakePipeline()
+        firstLaunch.transcribeOverrideForTesting = { _, _ in
+            await firstGate.wait()
+            return makeResult(text: "hello")
+        }
+        launch(firstLaunch, context, defaults)
+
+        // The sweep's fetch order decides which one starts; call it A.
+        let started = try XCTUnwrap(firstLaunch.transcribingMeetingID)
+        let waited = Set([first.id, second.id, third.id]).subtracting([started])
+        XCTAssertEqual(Set(firstLaunch.queuedMeetingIDs), waited, "all three went back in the queue")
+        XCTAssertTrue(attempts.hasAttempted(started), "A's run started: marked before its decode")
+        for id in waited {
+            XCTAssertFalse(attempts.hasAttempted(id), "B and C only waited")
+        }
+
+        // The second launch, over the same store: all three are still `.processing`.
+        let secondGate = Gate()
+        let secondLaunch = makeService()
+        secondLaunch.pipelineOverrideForTesting = makeFakePipeline()
+        secondLaunch.transcribeOverrideForTesting = { _, _ in
+            await secondGate.wait()
+            return makeResult(text: "hello")
+        }
+        launch(secondLaunch, context, defaults)
+
+        let requeuedAgain = [secondLaunch.transcribingMeetingID].compactMap { $0 } + secondLaunch.queuedMeetingIDs
+        XCTAssertEqual(Set(requeuedAgain), waited, "B and C are re-queued the second time")
+        XCTAssertFalse(requeuedAgain.contains(started), "A, whose run started, is not re-queued a second time")
+        let startedMeeting = try XCTUnwrap([first, second, third].first { $0.id == started })
+        XCTAssertEqual(startedMeeting.status, .completed, "A goes through the ordinary stale recovery")
+
+        // Stop both "launches" without starting anything else.
+        for service in [firstLaunch, secondLaunch] {
+            for id in service.queuedMeetingIDs { service.cancel(meetingID: id) }
+            service.cancel()
+        }
+        firstGate.open()
+        secondGate.open()
+        await firstLaunch.waitForBackgroundWorkForTesting()
+        await secondLaunch.waitForBackgroundWorkForTesting()
+    }
+
+    /// A re-queued meeting whose run completes has nothing left to protect
+    /// against: its mark is cleared, so the persisted list does not grow.
+    func testALaunchReQueuedRunThatCompletesClearsItsMark() async throws {
+        let context = try makeInMemoryModelContext()
+        let meeting = try makeMeeting(titled: "Completes", in: context)
+        try context.save()
+        let defaults = makeScratchDefaults(label: "launch-requeue-clear")
+        let service = makeService()
+        service.pipelineOverrideForTesting = makeFakePipeline()
+        let markedAtDecode = Flag()
+        let attempts = TranscriptionRequeueAttempts(defaults: defaults)
+        let meetingID = meeting.id
+        service.transcribeOverrideForTesting = { _, _ in
+            markedAtDecode.set(attempts.hasAttempted(meetingID))
+            return makeResult(text: "hello")
+        }
+
+        launch(service, context, defaults)
+        await service.waitForBackgroundWorkForTesting()
+
+        XCTAssertTrue(markedAtDecode.value, "marked before the decode ran")
+        XCTAssertEqual(service.lastCompletedMeetingID, meeting.id)
+        XCTAssertFalse(attempts.hasAttempted(meeting.id), "cleared once the run completed")
+        XCTAssertEqual(defaults.stringArray(forKey: TranscriptionRequeueAttempts.defaultsKey) ?? [], [])
+    }
+
     // MARK: - Waiting copy (pure)
 
     func testWaitingMessageWithOneMeetingQueuedHasNoPosition() {
@@ -408,6 +494,20 @@ final class TranscriptionQueueTests: XCTestCase {
         service.transcribeInBackground(
             meeting: meeting,
             modelContext: context,
+            terminologyService: TerminologyService(),
+            exportReporter: nil
+        )
+    }
+
+    /// One launch's stale-processing recovery, wired as `AppModel` wires it.
+    private func launch(_ service: TranscriptionService, _ context: ModelContext, _ defaults: UserDefaults) {
+        let tracker = TranscriptionRequeueTracker(attempts: TranscriptionRequeueAttempts(defaults: defaults))
+        tracker.observe(service)
+        AppModel.recoverStaleProcessingMeetings(
+            modelContext: context,
+            transcriptionService: service,
+            isSummarizationActive: false,
+            requeueTracker: tracker,
             terminologyService: TerminologyService(),
             exportReporter: nil
         )

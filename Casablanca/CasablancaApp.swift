@@ -236,6 +236,10 @@ final class AppModel {
     let summarizationService = SummarizationService()
     let terminologyService = TerminologyService()
     let exportStatusCenter = ExportStatusCenter()
+    /// Spends the launch re-queue's one attempt per meeting when its run starts.
+    @ObservationIgnored private let requeueTracker = TranscriptionRequeueTracker(
+        attempts: TranscriptionRequeueAttempts(defaults: .standard)
+    )
     let toastCenter = ToastCenter()
     let meetingListViewModel: MeetingListViewModel
     let updateService: UpdateService
@@ -270,6 +274,7 @@ final class AppModel {
         transcriptionService.automaticSummaryRequester = { [summarizationService] meeting, modelContext in
             summarizationService.requestAutomaticSummary(meeting: meeting, modelContext: modelContext)
         }
+        requeueTracker.observe(transcriptionService)
         meetingStartNotifier = MeetingStartNotifier(calendarService: calendarService)
         recordingController = MeetingRecordingController(recordingService: recordingService)
 
@@ -425,12 +430,29 @@ final class AppModel {
     /// First, though, a stale meeting with its recording and no transcript is
     /// put back in the transcription queue (once per meeting ever, per
     /// `StaleProcessingRequeue`) instead of being downgraded.
-    private func recoverStaleProcessingMeetings(
+    private func recoverStaleProcessingMeetings(modelContext: ModelContext) {
+        Self.recoverStaleProcessingMeetings(
+            modelContext: modelContext,
+            transcriptionService: transcriptionService,
+            isSummarizationActive: summarizationService.isSummarizing,
+            requeueTracker: requeueTracker,
+            terminologyService: terminologyService,
+            exportReporter: exportStatusCenter
+        )
+    }
+
+    /// The body of `recoverStaleProcessingMeetings(modelContext:)`, static so
+    /// the tests can run two launches against one store.
+    static func recoverStaleProcessingMeetings(
         modelContext: ModelContext,
-        requeueAttempts: TranscriptionRequeueAttempts = TranscriptionRequeueAttempts(defaults: .standard)
+        transcriptionService: TranscriptionService,
+        isSummarizationActive: Bool,
+        requeueTracker: TranscriptionRequeueTracker,
+        terminologyService: TerminologyService,
+        exportReporter: ExportStatusCenter?
     ) {
-        let isAnyPipelineActive = transcriptionService.isTranscribing || summarizationService.isSummarizing
-        let stale = Self.meetingsInProcessing(in: modelContext)
+        let isAnyPipelineActive = transcriptionService.isTranscribing || isSummarizationActive
+        let stale = meetingsInProcessing(in: modelContext)
         guard !stale.isEmpty else { return }
 
         var recovered = 0
@@ -441,7 +463,7 @@ final class AppModel {
             if StaleProcessingRequeue.shouldRequeue(
                 hasRecordingFile: hasRecordingFile,
                 hasTranscript: hasTranscript,
-                alreadyAttempted: requeueAttempts.hasAttempted(meeting.id)
+                alreadyAttempted: requeueTracker.hasAttempted(meeting.id)
             ) {
                 requeued.append(meeting)
                 continue
@@ -462,14 +484,14 @@ final class AppModel {
             Log.persistence.notice("Recovered \(recovered) stale .processing meeting(s) on launch.")
         }
         for meeting in requeued {
-            // Persisted BEFORE enqueueing: if this recording takes the app down
-            // again, the next launch must not try it a second time.
-            requeueAttempts.markAttempted(meeting.id)
+            // The attempt is spent when this meeting's run starts (before its
+            // decode), not here: see `TranscriptionRequeueTracker`.
+            requeueTracker.requeued(meeting.id)
             transcriptionService.transcribeInBackground(
                 meeting: meeting,
                 modelContext: modelContext,
                 terminologyService: terminologyService,
-                exportReporter: exportStatusCenter
+                exportReporter: exportReporter
             )
         }
         if !requeued.isEmpty {

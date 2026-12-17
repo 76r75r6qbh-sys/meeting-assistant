@@ -379,8 +379,9 @@ enum StaleProcessingRequeue {
     }
 }
 
-/// The meetings `StaleProcessingRequeue` has already put back in the queue at
-/// some launch, persisted so "once ever" survives a crash in that very run.
+/// The meetings whose launch re-queue (`StaleProcessingRequeue`) has started
+/// its run, persisted so "once ever" survives a crash in that very run. A run
+/// that completes takes its meeting out again (`TranscriptionRequeueTracker`).
 struct TranscriptionRequeueAttempts {
     static let defaultsKey = "transcriptionRequeueAttemptedMeetingIDs"
 
@@ -402,8 +403,60 @@ struct TranscriptionRequeueAttempts {
         defaults.set(ids, forKey: Self.defaultsKey)
     }
 
+    /// The meeting's run completed: nothing is left to protect against, and
+    /// the persisted list does not keep growing.
+    func clearAttempt(_ meetingID: UUID) {
+        let id = meetingID.uuidString
+        var ids = storedIDs
+        guard ids.contains(id) else { return }
+        ids.removeAll { $0 == id }
+        defaults.set(ids, forKey: Self.defaultsKey)
+    }
+
     private var storedIDs: [String] {
         defaults.stringArray(forKey: Self.defaultsKey) ?? []
+    }
+}
+
+/// Spends a launch re-queue's one attempt when the meeting's run STARTS, not
+/// when it is queued: quitting again while the first re-queued meeting still
+/// runs must leave the ones behind it their attempt. The mark lands before the
+/// decode begins, so a recording that takes the app down is still tried only
+/// once, and a run that completes clears it.
+@MainActor
+final class TranscriptionRequeueTracker {
+    private let attempts: TranscriptionRequeueAttempts
+    /// Re-queued at this launch, run not started yet.
+    private var awaitingStart: Set<UUID> = []
+
+    init(attempts: TranscriptionRequeueAttempts) {
+        self.attempts = attempts
+    }
+
+    func hasAttempted(_ meetingID: UUID) -> Bool {
+        attempts.hasAttempted(meetingID)
+    }
+
+    /// Call before handing the meeting to `TranscriptionService`: a meeting
+    /// that starts at once reports its start synchronously.
+    func requeued(_ meetingID: UUID) {
+        awaitingStart.insert(meetingID)
+    }
+
+    func runStarted(_ meetingID: UUID) {
+        guard awaitingStart.remove(meetingID) != nil else { return }
+        attempts.markAttempted(meetingID)
+    }
+
+    func runSucceeded(_ meetingID: UUID) {
+        attempts.clearAttempt(meetingID)
+    }
+
+    /// Routes `service`'s run notifications here. The service keeps the
+    /// tracker alive.
+    func observe(_ service: TranscriptionService) {
+        service.runStarted = { meetingID in self.runStarted(meetingID) }
+        service.runSucceeded = { meetingID in self.runSucceeded(meetingID) }
     }
 }
 

@@ -196,6 +196,15 @@ final class TranscriptionService {
     /// it creates alongside this service; nothing by default.
     @ObservationIgnored var automaticSummaryRequester: PostTranscriptionPipeline.SummaryRequester = { _, _ in }
 
+    /// Told a meeting's run was admitted: synchronously, before its decode
+    /// begins (a queued meeting only when its turn comes). The launch re-queue
+    /// marks its one attempt here, so a recording that takes the app down is
+    /// marked first and one that never got its turn is not.
+    @ObservationIgnored var runStarted: @MainActor (UUID) -> Void = { _ in }
+
+    /// Told a meeting's run finished cleanly, pipeline included.
+    @ObservationIgnored var runSucceeded: @MainActor (UUID) -> Void = { _ in }
+
     /// Keeping the model resident between meetings is a convenience; the system
     /// needing that RAM outranks it, so pressure hands it straight back.
     private let memoryPressureMonitor: MemoryPressureMonitoring
@@ -280,6 +289,7 @@ final class TranscriptionService {
         // re-appearing) hits the guard above before the task even starts.
         transcribingMeetingID = meeting.id
         errorsByMeetingID[meeting.id] = nil
+        runStarted(meeting.id)
         // Cleared so a re-transcription of the SAME meeting is still a change an
         // observer can see when it finishes — and ONLY then: a queued meeting
         // starts in the same main-actor turn its predecessor completes in, and
@@ -329,6 +339,7 @@ final class TranscriptionService {
                     modelContext: modelContext
                 )
                 self.lastCompletedMeetingID = meetingID
+                self.runSucceeded(meetingID)
             } catch {
                 // Cancellation is user intent, not a failure — never surface it.
                 guard !Task.isCancelled, !(error is CancellationError) else { return }
