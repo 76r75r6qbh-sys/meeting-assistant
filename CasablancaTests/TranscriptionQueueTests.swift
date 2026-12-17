@@ -135,6 +135,30 @@ final class TranscriptionQueueTests: XCTestCase {
         }
     }
 
+    /// Deleted in the sidebar (hidden, undo still possible) while it waited:
+    /// the same "live" check the summary queue applies skips it.
+    func testQueuedMeetingThatWasSoftDeletedIsDroppedAndTheNextRuns() async throws {
+        let context = try makeInMemoryModelContext()
+        let running = try makeMeeting(titled: "Running", in: context)
+        let softDeleted = try makeMeeting(titled: "Soft-deleted", in: context)
+        let next = try makeMeeting(titled: "Next", in: context)
+        let coalescer = MeetingExportCoalescer(delay: .zero, sleep: { _ in })
+        let isHidden = Flag()
+        let softDeletedID = softDeleted.id
+        coalescer.isPendingDeletion = { id in id == softDeletedID && isHidden.value }
+
+        let service = try await assertDequeueSkips(
+            softDeleted,
+            thenRuns: next,
+            after: running,
+            in: context,
+            service: makeService(exportCoalescer: coalescer)
+        ) {
+            isHidden.set(true)
+        }
+        XCTAssertNil(service.error(for: softDeleted.id), "a skipped soft-deleted meeting reports nothing")
+    }
+
     func testEachCompletionIsObservableWhenAQueuedMeetingFollows() async throws {
         let context = try makeInMemoryModelContext()
         let first = try makeMeeting(titled: "First", in: context)
@@ -450,11 +474,12 @@ final class TranscriptionQueueTests: XCTestCase {
         thenRuns next: Meeting,
         after running: Meeting,
         in context: ModelContext,
+        service: TranscriptionService? = nil,
         invalidate: () throws -> Void,
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws -> TranscriptionService {
-        let service = makeService()
+        let service = service ?? makeService()
         service.pipelineOverrideForTesting = makeFakePipeline()
         let gate = Gate()
         let decoded = EventLog()
@@ -480,10 +505,13 @@ final class TranscriptionQueueTests: XCTestCase {
         return service
     }
 
-    private func makeService() -> TranscriptionService {
+    private func makeService(
+        exportCoalescer: MeetingExportCoalescer = MeetingExportCoalescer(delay: .zero, sleep: { _ in })
+    ) -> TranscriptionService {
         TranscriptionService(
             sleepPreventer: QueueTestSleepPreventer(),
-            memoryPressureMonitor: QueueTestMemoryPressureMonitor()
+            memoryPressureMonitor: QueueTestMemoryPressureMonitor(),
+            exportCoalescer: exportCoalescer
         )
     }
 

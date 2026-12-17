@@ -209,12 +209,18 @@ final class TranscriptionService {
     /// needing that RAM outranks it, so pressure hands it straight back.
     private let memoryPressureMonitor: MemoryPressureMonitoring
 
+    /// Knows which meetings are soft-deleted (`MeetingExportCoalescer.isLive`),
+    /// the same check the summary queue applies at dequeue.
+    private let exportCoalescer: MeetingExportCoalescer
+
     init(
         sleepPreventer: SleepPreventing = ProcessInfoSleepPreventer(),
-        memoryPressureMonitor: MemoryPressureMonitoring = DispatchMemoryPressureMonitor()
+        memoryPressureMonitor: MemoryPressureMonitoring = DispatchMemoryPressureMonitor(),
+        exportCoalescer: MeetingExportCoalescer = .shared
     ) {
         self.sleepPreventer = sleepPreventer
         self.memoryPressureMonitor = memoryPressureMonitor
+        self.exportCoalescer = exportCoalescer
         memoryPressureMonitor.start { [weak self] in
             Task { @MainActor [weak self] in
                 self?.handleMemoryPressure()
@@ -407,7 +413,10 @@ final class TranscriptionService {
             removeFromQueue(meetingID)
             guard let request else { continue }
 
+            // A meeting deleted or soft-deleted (undo still open) while it
+            // waited counts as gone, as in the summary queue.
             let meeting = Self.fetchMeeting(id: meetingID, in: request.modelContext)
+                .flatMap { exportCoalescer.isLive($0) ? $0 : nil }
             let recordingFileExists = meeting?.recordingFileURL
                 .map { FileManager.default.fileExists(atPath: $0) } ?? false
             let verdict = QueuedTranscriptionCheck.verdict(

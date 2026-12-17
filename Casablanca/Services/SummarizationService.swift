@@ -498,7 +498,7 @@ final class SummarizationService {
 
     /// Still in its context, not deleted and not soft-deleted.
     private func isAlive(_ meeting: Meeting) -> Bool {
-        meeting.modelContext != nil && !meeting.isDeleted && !exportCoalescer.isPendingDeletion(meeting.id)
+        exportCoalescer.isLive(meeting)
     }
 
     /// The parsed summary only; see `summarizeWithFacts(meeting:templateID:)`.
