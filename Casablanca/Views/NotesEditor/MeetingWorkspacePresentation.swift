@@ -142,9 +142,27 @@ struct AutoPauseIndicatorPresentation {
 
     private static let visibilityWindow: TimeInterval = 300
 
+    /// The last five of `records`, when the latest one is a finished
+    /// auto-pause; nil otherwise (nothing could show). The clock is read only
+    /// in the first case: this runs in the notes editor's body.
+    static func latest(
+        of records: [RecordingInterruptionCoordinator.InterruptionRecord],
+        now: () -> Date = Date.init
+    ) -> AutoPauseIndicatorPresentation? {
+        guard records.last?.endedAt != nil else { return nil }
+        return AutoPauseIndicatorPresentation(records: Array(records.suffix(5)), referenceDate: now())
+    }
+
     var shouldShow: Bool {
+        shouldShow(at: referenceDate)
+    }
+
+    /// `shouldShow` as of `now`. The status bar asks with its own clock: it
+    /// re-renders every second while recording, the editor that built this
+    /// does not, so `referenceDate` can be minutes old.
+    func shouldShow(at now: Date) -> Bool {
         guard let latest = records.last, let endedAt = latest.endedAt else { return false }
-        return referenceDate.timeIntervalSince(endedAt) < Self.visibilityWindow
+        return now.timeIntervalSince(endedAt) < Self.visibilityWindow
     }
 
     var summary: String {
@@ -167,5 +185,21 @@ struct AutoPauseIndicatorPresentation {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
         return formatter.string(from: date)
+    }
+}
+
+/// The elapsed-time clock of the recording status bar and the focus pill:
+/// `MM:SS`, `HH:MM:SS` from an hour, whole seconds rounded, never negative.
+enum RecordingElapsedClock {
+    static func string(from elapsed: TimeInterval) -> String {
+        let totalSeconds = max(Int(elapsed.rounded()), 0)
+        let hours = totalSeconds / 3600
+        let minutes = (totalSeconds % 3600) / 60
+        let seconds = totalSeconds % 60
+
+        if hours > 0 {
+            return String(format: "%02d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%02d:%02d", minutes, seconds)
     }
 }

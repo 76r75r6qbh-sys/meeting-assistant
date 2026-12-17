@@ -184,10 +184,12 @@ struct RecordedMeetingView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
-            if shouldShowPipelineCard {
+            // Built once per render (it reads several services).
+            let pipeline = pipelinePresentation
+            if Self.shouldShowPipelineCard(pipeline) {
                 ProcessingStatusCard(
-                    presentation: pipelinePresentation,
-                    transcriptionProgress: transcriptionService.progress,
+                    presentation: pipeline,
+                    transcriptionProgress: transcriptionProgressOfThisMeeting,
                     summarizationStartedAt: summarizationService.summarizationStartedAt,
                     onCancel: cancelActiveStage,
                     onRetry: retryFailedStage,
@@ -289,7 +291,7 @@ struct RecordedMeetingView: View {
     private var pipelinePresentation: MeetingPipelinePresentation {
         MeetingPipelinePresentation(
             isThisMeetingTranscribing: isTranscribingThisMeeting,
-            transcriptionProgress: transcriptionService.progress,
+            transcriptionProgress: transcriptionProgressOfThisMeeting,
             isSummarizingThisMeeting: isSummarizingThisMeeting,
             summarizationPhase: summarizationService.phase,
             summarizationStartedAt: summarizationService.summarizationStartedAt,
@@ -298,8 +300,8 @@ struct RecordedMeetingView: View {
             summarizationProviderName: summarizationService.providerDisplayName,
             autoExportFailure: exportStatusCenter.failure(for: meeting.id),
             meetingStatus: meeting.status,
-            hasTranscript: meeting.transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
-            hasSummary: meeting.summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+            hasTranscript: meeting.transcript.containsNonWhitespace,
+            hasSummary: meeting.summary.containsNonWhitespace,
             autoSummarize: autoSummarizeAfterTranscription,
             autoExport: autoExportEnabled
         )
@@ -311,6 +313,14 @@ struct RecordedMeetingView: View {
     /// running meeting (a queued meeting is `.processing` too, but not running).
     private var isTranscribingThisMeeting: Bool {
         transcriptionService.transcribingMeetingID == meeting.id && meeting.status == .processing
+    }
+
+    /// `progress` changes every 400 ms while any meeting transcribes, so it is
+    /// read only for the meeting that is transcribing: read unconditionally,
+    /// every other meeting's view re-rendered on each tick. Only the
+    /// `.transcribing` stage shows it, and only this meeting gets that stage.
+    private var transcriptionProgressOfThisMeeting: Double {
+        isTranscribingThisMeeting ? transcriptionService.progress : 0
     }
 
     private func cancelActiveStage() {
@@ -381,20 +391,20 @@ struct RecordedMeetingView: View {
     }
 
     private var canSummarize: Bool {
-        meeting.transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false || hasNotes
+        meeting.transcript.containsNonWhitespace || hasNotes
     }
 
     /// Whether there's anything to ground a chat answer on — a transcript or a
     /// summary. (Notes alone aren't enough signal for grounded Q&A; the summary
     /// captures notes anyway.)
     private var hasGroundingContent: Bool {
-        meeting.transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            || meeting.summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        meeting.transcript.containsNonWhitespace
+            || meeting.summary.containsNonWhitespace
     }
 
     private var canExport: Bool {
-        meeting.summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            || meeting.transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        meeting.summary.containsNonWhitespace
+            || meeting.transcript.containsNonWhitespace
             || hasNotes
     }
 
@@ -426,10 +436,10 @@ struct RecordedMeetingView: View {
     /// Show the pipeline card whenever a stage is active, there's an error to
     /// surface (incl. auto-export failures), or there's a non-fatal warning to
     /// show (a success-with-caveat). Otherwise `.done`/`.idle` hide it.
-    private var shouldShowPipelineCard: Bool {
-        pipelinePresentation.isActive
-            || pipelinePresentation.hasError
-            || pipelinePresentation.warning != nil
+    private static func shouldShowPipelineCard(_ pipeline: MeetingPipelinePresentation) -> Bool {
+        pipeline.isActive
+            || pipeline.hasError
+            || pipeline.warning != nil
     }
 
     private var canReapplyTerminology: Bool {
@@ -441,9 +451,9 @@ struct RecordedMeetingView: View {
 
     private var primaryToolbarAction: ReviewPrimaryAction? {
         reviewPrimaryAction(
-            hasTranscript: meeting.transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+            hasTranscript: meeting.transcript.containsNonWhitespace,
             hasRecording: recordingURL != nil,
-            hasSummary: meeting.summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+            hasSummary: meeting.summary.containsNonWhitespace,
             canSummarize: canSummarize,
             canExport: canExport
         )
@@ -525,7 +535,7 @@ struct RecordedMeetingView: View {
                 }
             }
 
-            if meeting.transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false, recordingURL != nil {
+            if meeting.transcript.containsNonWhitespace, recordingURL != nil {
                 Button {
                     onTranscribe()
                 } label: {

@@ -7,8 +7,10 @@ import SwiftUI
 struct RecordingStatusBar<DeviceChip: View>: View {
     let presentation: MeetingWorkspacePresentation
     let autoPause: AutoPauseIndicatorPresentation?
-    let elapsed: String
-    /// Read only by the leaf meter, never by this body (see `LiveAudioLevelMeter`).
+    /// `elapsedTime` (once a second) is read here, in this bar, never in the
+    /// editor that hosts it: read in the editor's body, it re-evaluated the
+    /// whole editor every second of the recording. `audioLevel` (per capture
+    /// buffer) is read only by the leaf meter (see `LiveAudioLevelMeter`).
     let recordingService: AudioRecordingService
     let isPreparing: Bool
     let isFinalizing: Bool
@@ -22,8 +24,11 @@ struct RecordingStatusBar<DeviceChip: View>: View {
     @State private var pulseOpacity: Double = 1
 
     var body: some View {
+        let elapsed = RecordingElapsedClock.string(from: recordingService.elapsedTime)
         VStack(alignment: .leading, spacing: 0) {
-            if let autoPause, autoPause.shouldShow {
+            // Asked with the bar's own clock: the editor that built `autoPause`
+            // no longer re-renders every second, this bar does.
+            if let autoPause, autoPause.shouldShow(at: Date()) {
                 Text(autoPause.summary)
                     .font(.caption)
                     .foregroundStyle(Color.textSecondary)

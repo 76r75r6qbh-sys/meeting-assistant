@@ -4,7 +4,9 @@ import SwiftUI
 /// progress: pulsing dot + elapsed timer + compact pause/resume/stop controls.
 struct FocusRecordingPill: View {
     let presentation: MeetingWorkspacePresentation
-    let elapsed: String
+    /// Its `elapsedTime` (once a second) is read here, never in the editor
+    /// that hosts the pill (see `RecordingStatusBar.recordingService`).
+    let recordingService: AudioRecordingService
     let isRecordingState: Bool
     let isPreparing: Bool
     let isFinalizing: Bool
@@ -16,6 +18,7 @@ struct FocusRecordingPill: View {
     @State private var pulseOpacity: Double = 1
 
     var body: some View {
+        let elapsed = RecordingElapsedClock.string(from: recordingService.elapsedTime)
         HStack(spacing: CasaSpace.sm) {
             Circle()
                 .fill(Color.stateRecording)

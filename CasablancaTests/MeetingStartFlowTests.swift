@@ -95,6 +95,17 @@ final class MeetingStartFlowTests: XCTestCase {
 
 @MainActor
 final class MeetingWorkspacePresentationTests: XCTestCase {
+    /// The clock the recording status bar and the focus pill show.
+    func testRecordingElapsedClockFormat() {
+        XCTAssertEqual(RecordingElapsedClock.string(from: 0), "00:00")
+        XCTAssertEqual(RecordingElapsedClock.string(from: -3), "00:00")
+        XCTAssertEqual(RecordingElapsedClock.string(from: 59.4), "00:59")
+        XCTAssertEqual(RecordingElapsedClock.string(from: 59.6), "01:00")
+        XCTAssertEqual(RecordingElapsedClock.string(from: 3_599), "59:59")
+        XCTAssertEqual(RecordingElapsedClock.string(from: 3_600), "01:00:00")
+        XCTAssertEqual(RecordingElapsedClock.string(from: 37_230), "10:20:30")
+    }
+
     func testNotesOnlyWorkspaceShowsStartRecordingButton() {
         let meeting = Meeting(title: "Weekly Sync", date: .now, status: .notesOnly)
         let presentation = MeetingWorkspacePresentation(
@@ -2097,6 +2108,61 @@ final class AutoPauseIndicatorPresentationTests: XCTestCase {
         XCTAssertTrue(presentation.shouldShow)
         XCTAssertTrue(presentation.summary.contains("microphone"))
         XCTAssertTrue(presentation.summary.contains("Resume"))
+    }
+
+    /// The status bar re-renders every second while recording; the editor
+    /// that builds this presentation no longer does, so the bar asks with its
+    /// own clock and the five-minute window still closes.
+    func testShouldShowAtLaterTimeClosesTheWindow() {
+        let ended = Date(timeIntervalSince1970: 1_012)
+        let record = RecordingInterruptionCoordinator.InterruptionRecord(
+            reason: .screenLock,
+            startedAt: Date(timeIntervalSince1970: 1_000),
+            endedAt: ended,
+            resumedAutomatically: true
+        )
+        let presentation = AutoPauseIndicatorPresentation(records: [record], referenceDate: ended.addingTimeInterval(10))
+
+        XCTAssertTrue(presentation.shouldShow)
+        XCTAssertTrue(presentation.shouldShow(at: ended.addingTimeInterval(299)))
+        XCTAssertFalse(presentation.shouldShow(at: ended.addingTimeInterval(301)))
+    }
+
+    /// Without a finished auto-pause there is nothing to show, and the clock
+    /// is not read (this runs in the editor's body).
+    func testLatestReadsTheClockOnlyForAFinishedAutoPause() throws {
+        let started = Date(timeIntervalSince1970: 1_000)
+        let ended = Date(timeIntervalSince1970: 1_012)
+        var clockReads = 0
+        let clock = { () -> Date in
+            clockReads += 1
+            return ended.addingTimeInterval(5)
+        }
+
+        XCTAssertNil(AutoPauseIndicatorPresentation.latest(of: [], now: clock))
+        let running = RecordingInterruptionCoordinator.InterruptionRecord(
+            reason: .systemSleep, startedAt: started, endedAt: nil, resumedAutomatically: false
+        )
+        XCTAssertNil(AutoPauseIndicatorPresentation.latest(of: [running], now: clock))
+        XCTAssertEqual(clockReads, 0)
+
+        let finished = RecordingInterruptionCoordinator.InterruptionRecord(
+            reason: .screenLock, startedAt: started, endedAt: ended, resumedAutomatically: true
+        )
+        let older = (0..<6).map { index in
+            RecordingInterruptionCoordinator.InterruptionRecord(
+                reason: .screenLock,
+                startedAt: Date(timeIntervalSince1970: Double(index)),
+                endedAt: Date(timeIntervalSince1970: Double(index) + 0.5),
+                resumedAutomatically: true
+            )
+        }
+        let presentation = try XCTUnwrap(AutoPauseIndicatorPresentation.latest(of: older + [finished], now: clock))
+        XCTAssertEqual(clockReads, 1)
+        XCTAssertEqual(presentation.records.count, 5, "The last five, as before")
+        XCTAssertEqual(presentation.records.last, finished)
+        XCTAssertEqual(presentation.referenceDate, ended.addingTimeInterval(5))
+        XCTAssertTrue(presentation.shouldShow)
     }
 }
 
