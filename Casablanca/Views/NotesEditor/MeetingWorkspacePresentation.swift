@@ -153,6 +153,21 @@ struct AutoPauseIndicatorPresentation {
         return AutoPauseIndicatorPresentation(records: Array(records.suffix(5)), referenceDate: now())
     }
 
+    /// The notice text as of `now`, or nil when nothing should show. The status
+    /// bar asks this on its own once-a-second re-render, straight from the
+    /// coordinator's events: the coordinator is not observable, so a notice
+    /// built by the editor kept saying "tap Resume to continue." after an
+    /// automatic resume until something else re-rendered the editor.
+    static func notice(
+        for records: [RecordingInterruptionCoordinator.InterruptionRecord],
+        at now: Date
+    ) -> String? {
+        guard let presentation = latest(of: records, now: { now }),
+              presentation.shouldShow(at: now)
+        else { return nil }
+        return presentation.summary
+    }
+
     var shouldShow: Bool {
         shouldShow(at: referenceDate)
     }

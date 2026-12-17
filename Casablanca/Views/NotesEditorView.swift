@@ -43,7 +43,7 @@ struct NotesEditorView: View {
                 if presentation.showsExpandedRecordingChrome && !presentation.isFocusModeActive {
                     RecordingStatusBar(
                         presentation: presentation,
-                        autoPause: autoPauseIndicatorPresentation,
+                        interruptionCoordinator: interruptionCoordinator,
                         recordingService: recordingService,
                         isPreparing: recordingService.isPreparing,
                         isFinalizing: isFinalizingRecording,
@@ -235,13 +235,6 @@ struct NotesEditorView: View {
             isFinalizing: isFinalizingRecording,
             prefersRecordingFocusMode: recordingWorkspaceFocusMode
         )
-    }
-
-    /// Nil, without reading the clock, unless the latest interruption is a
-    /// finished auto-pause.
-    private var autoPauseIndicatorPresentation: AutoPauseIndicatorPresentation? {
-        guard let interruptionCoordinator else { return nil }
-        return AutoPauseIndicatorPresentation.latest(of: interruptionCoordinator.recentEvents)
     }
 
     private var prepPresentation: MeetingPrepPresentation {

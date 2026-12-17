@@ -2164,6 +2164,47 @@ final class AutoPauseIndicatorPresentationTests: XCTestCase {
         XCTAssertEqual(presentation.referenceDate, ended.addingTimeInterval(5))
         XCTAssertTrue(presentation.shouldShow)
     }
+
+    /// The status bar derives the notice itself, from the coordinator's
+    /// events, on its own once-a-second re-render: an automatic resume reads
+    /// as resumed without waiting for the editor to re-render.
+    func testNoticeForAStreamFailureResumedAutomaticallyReadsAsResumed() throws {
+        let started = Date(timeIntervalSince1970: 1_000)
+        let ended = Date(timeIntervalSince1970: 1_600)
+        let paused = RecordingInterruptionCoordinator.InterruptionRecord(
+            reason: .streamFailure(underlyingDescription: "no displays or windows found"),
+            startedAt: started,
+            endedAt: ended,
+            resumedAutomatically: false
+        )
+        var resumed = paused
+        resumed.resumedAutomatically = true
+
+        let before = try XCTUnwrap(AutoPauseIndicatorPresentation.notice(for: [paused], at: ended.addingTimeInterval(1)))
+        XCTAssertTrue(before.hasSuffix("tap Resume to continue."), before)
+
+        let after = try XCTUnwrap(AutoPauseIndicatorPresentation.notice(for: [resumed], at: ended.addingTimeInterval(1)))
+        XCTAssertEqual(
+            after,
+            "Auto-paused at \(AutoPauseIndicatorPresentation(records: [], referenceDate: started).formattedTime(started)) — recording stream stopped — recording resumed."
+        )
+    }
+
+    func testNoticeIsNilWithoutAFinishedAutoPauseOrPastTheWindow() {
+        let started = Date(timeIntervalSince1970: 1_000)
+        let ended = Date(timeIntervalSince1970: 1_012)
+        let running = RecordingInterruptionCoordinator.InterruptionRecord(
+            reason: .screenLock, startedAt: started, endedAt: nil, resumedAutomatically: false
+        )
+        let finished = RecordingInterruptionCoordinator.InterruptionRecord(
+            reason: .screenLock, startedAt: started, endedAt: ended, resumedAutomatically: true
+        )
+
+        XCTAssertNil(AutoPauseIndicatorPresentation.notice(for: [], at: ended))
+        XCTAssertNil(AutoPauseIndicatorPresentation.notice(for: [running], at: ended))
+        XCTAssertNotNil(AutoPauseIndicatorPresentation.notice(for: [finished], at: ended.addingTimeInterval(299)))
+        XCTAssertNil(AutoPauseIndicatorPresentation.notice(for: [finished], at: ended.addingTimeInterval(301)))
+    }
 }
 
 /// Suspends the first `start()` a vendor hands out until the test releases it,

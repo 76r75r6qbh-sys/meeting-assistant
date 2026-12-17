@@ -6,7 +6,11 @@ import SwiftUI
 /// chip (injected by the parent), and the pause/resume/stop controls.
 struct RecordingStatusBar<DeviceChip: View>: View {
     let presentation: MeetingWorkspacePresentation
-    let autoPause: AutoPauseIndicatorPresentation?
+    /// Read here, on the bar's own once-a-second re-render, rather than by the
+    /// editor: the coordinator is not observable, so a notice built by the
+    /// editor could keep saying "tap Resume to continue." after an automatic
+    /// resume.
+    let interruptionCoordinator: RecordingInterruptionCoordinator?
     /// `elapsedTime` (once a second) is read here, in this bar, never in the
     /// editor that hosts it: read in the editor's body, it re-evaluated the
     /// whole editor every second of the recording. `audioLevel` (per capture
@@ -26,10 +30,11 @@ struct RecordingStatusBar<DeviceChip: View>: View {
     var body: some View {
         let elapsed = RecordingElapsedClock.string(from: recordingService.elapsedTime)
         VStack(alignment: .leading, spacing: 0) {
-            // Asked with the bar's own clock: the editor that built `autoPause`
-            // no longer re-renders every second, this bar does.
-            if let autoPause, autoPause.shouldShow(at: Date()) {
-                Text(autoPause.summary)
+            if let autoPauseNotice = AutoPauseIndicatorPresentation.notice(
+                for: interruptionCoordinator?.recentEvents ?? [],
+                at: Date()
+            ) {
+                Text(autoPauseNotice)
                     .font(.caption)
                     .foregroundStyle(Color.textSecondary)
                     .frame(maxWidth: .infinity, alignment: .leading)

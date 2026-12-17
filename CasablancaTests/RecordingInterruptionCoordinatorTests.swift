@@ -275,6 +275,137 @@ final class RecordingInterruptionCoordinatorTests: XCTestCase {
         XCTAssertEqual(env.meeting.status, .pausedRecording)
     }
 
+    // MARK: - Stream failure behind the lock screen
+
+    private static let noDisplayFailure = RecordingInterruptionReason.streamFailure(
+        underlyingDescription: "no displays or windows found"
+    )
+
+    /// Measured on 2026-12-16: the session locked, the display went off, and
+    /// ScreenCaptureKit failed the system-audio stream. The user is not there
+    /// to have stopped it, so the unlock that says they are back resumes it
+    /// once, for the meeting that was recording.
+    func testStreamFailureWhileLockedResumesOnceOnUnlock() async {
+        let env = makeEnv()
+        env.coordinator.bind(meeting: env.meeting)
+
+        env.fireSessionLock(true)
+        env.fireStart(Self.noDisplayFailure, atOffset: 60)
+        await env.flush()
+        XCTAssertEqual(env.meeting.status, .pausedRecording)
+        XCTAssertEqual(env.service.calls, [.handleSystemInterrupt(Self.noDisplayFailure)])
+
+        env.advance(by: 10 * 60)
+        env.fireSessionLock(false)
+        await env.flush()
+
+        XCTAssertEqual(
+            env.service.calls,
+            [.handleSystemInterrupt(Self.noDisplayFailure), .resume],
+            "The unlock must attempt the resume"
+        )
+        XCTAssertEqual(env.service.resumedMeetingIDs, [env.meeting.id])
+        XCTAssertEqual(env.meeting.status, .recording)
+        XCTAssertEqual(env.notifier.posted.last?.title, "Recording resumed")
+
+        env.fireSessionLock(true)
+        env.fireSessionLock(false)
+        await env.flush()
+        XCTAssertEqual(
+            env.service.calls.filter { $0 == .resume }.count,
+            1,
+            "One attempt: a later unlock must not resume again"
+        )
+    }
+
+    /// A stream failure while the user is at the Mac is what stopping the
+    /// capture from the system UI looks like: it stays paused, and a later
+    /// lock and unlock must not resume it behind the user's back. This is also
+    /// what happens when the failure lands before the lock is reported.
+    func testStreamFailureWhileUnlockedDoesNotResumeOnALaterLockAndUnlock() async {
+        let env = makeEnv()
+        env.coordinator.bind(meeting: env.meeting)
+
+        env.fireStart(Self.noDisplayFailure, atOffset: 60)
+        await env.flush()
+        XCTAssertEqual(env.meeting.status, .pausedRecording)
+
+        env.advance(by: 60)
+        env.fireSessionLock(true)
+        env.advance(by: 60)
+        env.fireSessionLock(false)
+        await env.flush()
+
+        XCTAssertEqual(env.service.calls, [.handleSystemInterrupt(Self.noDisplayFailure)])
+        XCTAssertEqual(env.meeting.status, .pausedRecording)
+    }
+
+    /// Stop takes the armed retry with it, as it does the existing one. The
+    /// meeting is deliberately left `.pausedRecording` so only the cleared
+    /// retry can keep the unlock from resuming.
+    func testStreamFailureWhileLockedThenStopDoesNotResumeOnUnlock() async {
+        let env = makeEnv()
+        env.coordinator.bind(meeting: env.meeting)
+
+        env.fireSessionLock(true)
+        env.fireStart(Self.noDisplayFailure, atOffset: 60)
+        await env.flush()
+        XCTAssertEqual(env.meeting.status, .pausedRecording)
+
+        env.coordinator.notifyMeetingTransitioned(to: .processing)
+        env.advance(by: 60)
+        env.fireSessionLock(false)
+        await env.flush()
+
+        XCTAssertEqual(env.service.calls, [.handleSystemInterrupt(Self.noDisplayFailure)])
+    }
+
+    /// The armed retry faces the deadline the existing unlock retry applies:
+    /// with no scheduled end, 30 minutes from the pause.
+    func testStreamFailureWhileLockedUnlockPastTheDeadlineDoesNotResume() async {
+        let env = makeEnv()
+        env.coordinator.bind(meeting: env.meeting)
+
+        env.fireSessionLock(true)
+        env.fireStart(Self.noDisplayFailure, atOffset: 60)
+        await env.flush()
+        XCTAssertEqual(env.meeting.status, .pausedRecording)
+
+        env.advance(by: SleepResumePolicy.fallbackWindow)
+        env.fireSessionLock(false)
+        await env.flush()
+
+        XCTAssertEqual(env.service.calls, [.handleSystemInterrupt(Self.noDisplayFailure)])
+        XCTAssertEqual(env.meeting.status, .pausedRecording)
+    }
+
+    /// After the armed resume, the notice the status bar shows reads as
+    /// resumed. In the app the stream failure's `.ended` arrives from inside
+    /// the resume (the monitor ends hard failures when a segment starts); the
+    /// fake service does not, so the test sends it.
+    func testStreamFailureResumedOnUnlockReadsAsResumedInTheNotice() async throws {
+        let env = makeEnv()
+        env.coordinator.bind(meeting: env.meeting)
+
+        env.fireSessionLock(true)
+        env.fireStart(Self.noDisplayFailure, atOffset: 60)
+        await env.flush()
+        env.advance(by: 60)
+        env.fireSessionLock(false)
+        await env.flush()
+        env.fireEnd(Self.noDisplayFailure, atOffset: 120)
+        await env.flush()
+
+        XCTAssertEqual(env.service.calls.filter { $0 == .resume }.count, 1, "The .ended must not resume a second time")
+        let notice = try XCTUnwrap(
+            AutoPauseIndicatorPresentation.notice(
+                for: env.coordinator.recentEvents,
+                at: Date(timeIntervalSince1970: 121)
+            )
+        )
+        XCTAssertTrue(notice.hasSuffix("recording resumed."), notice)
+    }
+
     /// The coordinator cancels `resumeTask` from `clearInterruptionBookkeeping`
     /// when the user presses Stop, so the in-flight resume throws
     /// `CancellationError`. That is the user getting what they asked for, not a
