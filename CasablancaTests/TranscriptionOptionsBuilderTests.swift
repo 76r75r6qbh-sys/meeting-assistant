@@ -295,14 +295,22 @@ final class TranscriptionOptionsBuilderTests: XCTestCase {
 
     // MARK: - Prompt terms
 
-    func testPromptTermsKeyDefaultTrueAndOverridable() {
+    func testPromptTermsKeyDefaultFalseAndOverridable() {
         XCTAssertEqual(TranscriptionOptionsBuilder.Key.promptTerms, "whisperPromptTerms")
 
+        // Off by default: the prompt shares the window with the transcript and
+        // was measured to remove words.
         let byDefault = TranscriptionOptionsBuilder.resolve(language: "nl", defaults: defaults)
-        XCTAssertTrue(byDefault.promptTermsEnabled)
+        XCTAssertFalse(byDefault.promptTermsEnabled)
         XCTAssertNil(byDefault.decoding.promptTokens)
-        XCTAssertTrue(byDefault.summaryLine.contains("promptTerms=true"), byDefault.summaryLine)
+        XCTAssertTrue(byDefault.summaryLine.contains("promptTerms=false"), byDefault.summaryLine)
         XCTAssertTrue(byDefault.summaryLine.contains("promptTokens=0"), byDefault.summaryLine)
+
+        // `-whisperPromptTerms YES` on the command line arrives as a string.
+        defaults.set("YES", forKey: TranscriptionOptionsBuilder.Key.promptTerms)
+        let on = TranscriptionOptionsBuilder.resolve(language: "nl", defaults: defaults)
+        XCTAssertTrue(on.promptTermsEnabled)
+        XCTAssertTrue(on.summaryLine.contains("promptTerms=true"), on.summaryLine)
 
         defaults.set("NO", forKey: TranscriptionOptionsBuilder.Key.promptTerms)
         let off = TranscriptionOptionsBuilder.resolve(language: "nl", defaults: defaults)
@@ -325,6 +333,68 @@ final class TranscriptionOptionsBuilderTests: XCTestCase {
         let empty = base.withPromptTokens([])
         XCTAssertNil(empty.decoding.promptTokens)
         XCTAssertEqual(empty, base)
+    }
+
+    // MARK: - Prompt token limit
+
+    func testPromptTokenLimitKeyName() {
+        XCTAssertEqual(TranscriptionOptionsBuilder.Key.promptTokenLimit, "whisperPromptTokenLimit")
+    }
+
+    func testPromptTokenLimitAbsentIsDefault() {
+        XCTAssertEqual(
+            TranscriptionOptionsBuilder.promptTokenLimit(defaults),
+            WhisperPromptBuilder.defaultPromptTokenLimit
+        )
+    }
+
+    func testPromptTokenLimitOverride() {
+        // As a command-line argument it arrives as a string.
+        defaults.set("32", forKey: TranscriptionOptionsBuilder.Key.promptTokenLimit)
+        XCTAssertEqual(TranscriptionOptionsBuilder.promptTokenLimit(defaults), 32)
+
+        defaults.set(64, forKey: TranscriptionOptionsBuilder.Key.promptTokenLimit)
+        XCTAssertEqual(TranscriptionOptionsBuilder.promptTokenLimit(defaults), 64)
+    }
+
+    func testPromptTokenLimitClampedToWhisperKitCeiling() {
+        defaults.set("500", forKey: TranscriptionOptionsBuilder.Key.promptTokenLimit)
+        XCTAssertEqual(TranscriptionOptionsBuilder.promptTokenLimit(defaults), 111)
+        XCTAssertEqual(
+            TranscriptionOptionsBuilder.promptTokenLimit(defaults), WhisperPromptBuilder.whisperKitPromptCeiling
+        )
+    }
+
+    func testPromptTokenLimitZeroNegativeOrGarbageIsDefault() {
+        // Zero is not "off": `-whisperPromptTerms NO` is.
+        for value in ["0", "-5", "abc", "32.5", ""] {
+            defaults.set(value, forKey: TranscriptionOptionsBuilder.Key.promptTokenLimit)
+            XCTAssertEqual(
+                TranscriptionOptionsBuilder.promptTokenLimit(defaults),
+                WhisperPromptBuilder.defaultPromptTokenLimit,
+                "value \(value)"
+            )
+        }
+        defaults.set(0, forKey: TranscriptionOptionsBuilder.Key.promptTokenLimit)
+        XCTAssertEqual(TranscriptionOptionsBuilder.promptTokenLimit(defaults), WhisperPromptBuilder.defaultPromptTokenLimit)
+        defaults.set(-5, forKey: TranscriptionOptionsBuilder.Key.promptTokenLimit)
+        XCTAssertEqual(TranscriptionOptionsBuilder.promptTokenLimit(defaults), WhisperPromptBuilder.defaultPromptTokenLimit)
+    }
+
+    func testResolvedCarriesPromptTokenLimitAndSummaryShowsIt() {
+        let byDefault = TranscriptionOptionsBuilder.resolve(language: "nl", defaults: defaults)
+        XCTAssertEqual(byDefault.promptTokenLimit, WhisperPromptBuilder.defaultPromptTokenLimit)
+        XCTAssertTrue(byDefault.summaryLine.contains("promptLimit=48"), byDefault.summaryLine)
+
+        defaults.set("32", forKey: TranscriptionOptionsBuilder.Key.promptTokenLimit)
+        let overridden = TranscriptionOptionsBuilder.resolve(language: "nl", defaults: defaults)
+        XCTAssertEqual(overridden.promptTokenLimit, 32)
+        XCTAssertTrue(overridden.summaryLine.contains("promptLimit=32"), overridden.summaryLine)
+        XCTAssertNotEqual(byDefault, overridden)
+
+        // The token count still reports what was actually sent.
+        let prompted = overridden.withPromptTokens([1, 2, 3])
+        XCTAssertTrue(prompted.summaryLine.contains("promptTokens=3 promptLimit=32"), prompted.summaryLine)
     }
 
     // MARK: - Summary line

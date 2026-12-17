@@ -91,10 +91,21 @@ struct TranscriptionOptionsBuilder {
         static let silentChunkEnergy = "whisperSilentChunkEnergy"
         static let logProbThreshold = "whisperLogProbThreshold"
         static let compressionRatioThreshold = "whisperCompressionRatioThreshold"
-        /// Feed the terminology list to Whisper as prompt tokens (default on;
-        /// only takes effect when terminology correction is on and the list
-        /// is non-empty). `-whisperPromptTerms NO` A/Bs it.
+        /// Feed the terminology list to Whisper as prompt tokens (only takes
+        /// effect when terminology correction is on and the list is
+        /// non-empty). Default off: the prompt shares the window's token
+        /// positions with the transcript and was measured to remove words
+        /// (see docs/transcription-benchmarks.md, "Model and prompt
+        /// measurements, 2026-12-17"). The terminology pass after
+        /// transcription still corrects spellings. `-whisperPromptTerms YES`
+        /// A/Bs it.
         static let promptTerms = "whisperPromptTerms"
+        /// The most tokens the terminology prompt may take (default
+        /// `WhisperPromptBuilder.defaultPromptTokenLimit`, clamped to
+        /// `1...WhisperPromptBuilder.whisperKitPromptCeiling`). Absent, zero,
+        /// negative or not a whole number means the default; it is not an
+        /// off switch, `promptTerms` is. `-whisperPromptTokenLimit 32` A/Bs it.
+        static let promptTokenLimit = "whisperPromptTokenLimit"
     }
 
     // Defaults: exactly what the app did before this seam existed, except
@@ -126,7 +137,8 @@ struct TranscriptionOptionsBuilder {
     private static let defaultEncoderCompute: MLComputeUnits = .cpuAndNeuralEngine
     private static let defaultDecoderCompute: MLComputeUnits = .cpuAndNeuralEngine
     private static let defaultPrefillCompute: MLComputeUnits = .cpuOnly
-    private static let defaultPromptTerms = true
+    /// Measured 2026-12-17: the prompt removes words; see `Key.promptTerms`.
+    private static let defaultPromptTerms = false
 
     /// Everything one transcription run needs, plus a one-line description of it
     /// for the log so a timing report can be tied back to the settings that
@@ -143,12 +155,15 @@ struct TranscriptionOptionsBuilder {
         /// tokens themselves need the loaded tokenizer, so they are attached
         /// afterwards with `withPromptTokens`.
         let promptTermsEnabled: Bool
+        /// The most tokens the terminology prompt may take; see
+        /// `TranscriptionOptionsBuilder.promptTokenLimit(_:)`.
+        let promptTokenLimit: Int
         /// Everything except the prompt-token count, which is only known once
         /// the tokenizer has run.
         let baseSummaryLine: String
 
         var summaryLine: String {
-            baseSummaryLine + " promptTokens=\(decoding.promptTokens?.count ?? 0)"
+            baseSummaryLine + " promptTokens=\(decoding.promptTokens?.count ?? 0) promptLimit=\(promptTokenLimit)"
         }
 
         /// A copy that decodes with `tokens` as Whisper's previous-text
@@ -164,6 +179,7 @@ struct TranscriptionOptionsBuilder {
         static func == (lhs: Resolved, rhs: Resolved) -> Bool {
             lhs.dropSilentChunks == rhs.dropSilentChunks
                 && lhs.promptTermsEnabled == rhs.promptTermsEnabled
+                && lhs.promptTokenLimit == rhs.promptTokenLimit
                 && lhs.decoding.promptTokens == rhs.decoding.promptTokens
                 && lhs.silentChunkEnergyThreshold == rhs.silentChunkEnergyThreshold
                 && lhs.summaryLine == rhs.summaryLine
@@ -282,8 +298,21 @@ struct TranscriptionOptionsBuilder {
             dropSilentChunks: dropSilentChunks,
             silentChunkEnergyThreshold: silentChunkEnergy,
             promptTermsEnabled: promptTerms,
+            promptTokenLimit: promptTokenLimit(defaults),
             baseSummaryLine: summaryLine
         )
+    }
+
+    /// The most tokens the terminology prompt may take, from
+    /// `Key.promptTokenLimit`. Clamped to WhisperKit's prompt ceiling, so the
+    /// app never sends a prompt WhisperKit would cut the start off. Zero,
+    /// negative or unparseable falls back to the default: a typo costs a
+    /// comparison, and turning the prompt off is `Key.promptTerms`' job.
+    static func promptTokenLimit(_ defaults: UserDefaults) -> Int {
+        guard let value = int(defaults, Key.promptTokenLimit), value > 0 else {
+            return WhisperPromptBuilder.defaultPromptTokenLimit
+        }
+        return min(value, WhisperPromptBuilder.whisperKitPromptCeiling)
     }
 
     // MARK: - Reading overrides

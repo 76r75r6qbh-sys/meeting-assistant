@@ -79,6 +79,10 @@ struct MeetingPipelinePresentation {
     /// nil, so this guards `isSummarizePending` against false positives.
     private let isSummarizingThisMeeting: Bool
 
+    /// This meeting's summary waits in the service's queue behind another
+    /// meeting's (and is not running itself).
+    private let isSummaryWaiting: Bool
+
     /// `retrying` attempt info, surfaced from the summarization phase, so the UI
     /// can show "Retrying (2/3)…" without re-reading the service.
     let retryAttempt: (attempt: Int, maxAttempts: Int)?
@@ -96,6 +100,7 @@ struct MeetingPipelinePresentation {
         transcriptionProgress: Double,
         // Summarization (service is app-wide; scope by meeting id)
         isSummarizingThisMeeting: Bool,
+        isSummaryWaitingThisMeeting: Bool = false,
         summarizationPhase: SummarizationService.SummarizationPhase,
         summarizationStartedAt: Date?,
         summarizationError: String?,
@@ -114,6 +119,7 @@ struct MeetingPipelinePresentation {
         self.autoSummarize = autoSummarize
         self.autoExport = autoExport
         self.isSummarizingThisMeeting = isSummarizingThisMeeting
+        self.isSummaryWaiting = isSummaryWaitingThisMeeting && !isSummarizingThisMeeting
         self.summarizationPhase = isSummarizingThisMeeting ? summarizationPhase : nil
         self.summarizationProviderName = summarizationProviderName
 
@@ -131,6 +137,7 @@ struct MeetingPipelinePresentation {
             isThisMeetingTranscribing: isThisMeetingTranscribing,
             transcriptionProgress: transcriptionProgress,
             isSummarizingThisMeeting: isSummarizingThisMeeting,
+            isSummaryWaiting: isSummaryWaitingThisMeeting,
             summarizationStartedAt: summarizationStartedAt,
             summarizationError: summarizationError,
             autoExportFailure: autoExportFailure,
@@ -147,6 +154,9 @@ struct MeetingPipelinePresentation {
     /// Priority order, most-active first:
     /// 1. Live transcription for this meeting.
     /// 2. Live summarization for this meeting.
+    /// 2a. This meeting's summary waits behind another meeting's: a quiet
+    ///     pending summarize stage the user can cancel. It outranks an old
+    ///     error and an existing summary (a Retry or Regenerate is waiting).
     /// 3. A summarization error (failed summarize).
     /// 4. An auto-export failure (failed export).
     /// 5. A stale `.processing` meeting with nothing running → treated as a
@@ -160,6 +170,7 @@ struct MeetingPipelinePresentation {
         isThisMeetingTranscribing: Bool,
         transcriptionProgress: Double,
         isSummarizingThisMeeting: Bool,
+        isSummaryWaiting: Bool,
         summarizationStartedAt: Date?,
         summarizationError: String?,
         autoExportFailure: AutoExportFailure?,
@@ -175,6 +186,10 @@ struct MeetingPipelinePresentation {
 
         if isSummarizingThisMeeting {
             return .summarizing(startedAt: summarizationStartedAt)
+        }
+
+        if isSummaryWaiting {
+            return .summarizing(startedAt: nil)
         }
 
         if let message = summarizationError {
@@ -231,6 +246,12 @@ struct MeetingPipelinePresentation {
         return false
     }
 
+    /// The pending summarize stage is a queued request (not only the armed
+    /// automatic one), so the card offers Cancel for it.
+    var canCancelWaitingSummary: Bool {
+        isSummaryWaiting && isSummarizePending
+    }
+
     /// Index of the stage currently in flight (or failed), for chip rendering.
     private var activeKind: PipelineStageKind? {
         switch stage {
@@ -274,6 +295,9 @@ struct MeetingPipelinePresentation {
         case .transcribing:
             return "Transcribing…"
         case .summarizing:
+            if isSummaryWaiting {
+                return SummaryQueueCopy.waiting
+            }
             if isSummarizePending {
                 return "Waiting to summarize…"
             }
@@ -340,6 +364,99 @@ enum StaleProcessingRecovery {
         // No transcript, no notes: leave it as completed so it stops spinning and
         // the detail view surfaces the transcription-failed/Retry affordance.
         return .completed
+    }
+}
+
+/// Pure launch-time decision taken BEFORE `StaleProcessingRecovery`: a stale
+/// `.processing` meeting whose recording is still on disk and was never
+/// transcribed is most likely one the app quit on while it waited or ran. It
+/// stays `.processing` and goes back into the transcription queue — once per
+/// meeting ever, so a recording that takes the app down cannot do so on every
+/// launch. Everything else goes through `StaleProcessingRecovery` unchanged.
+enum StaleProcessingRequeue {
+    static func shouldRequeue(hasRecordingFile: Bool, hasTranscript: Bool, alreadyAttempted: Bool) -> Bool {
+        hasRecordingFile && !hasTranscript && !alreadyAttempted
+    }
+}
+
+/// The meetings whose launch re-queue (`StaleProcessingRequeue`) has started
+/// its run, persisted so "once ever" survives a crash in that very run. A run
+/// that completes takes its meeting out again (`TranscriptionRequeueTracker`).
+struct TranscriptionRequeueAttempts {
+    static let defaultsKey = "transcriptionRequeueAttemptedMeetingIDs"
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+    }
+
+    func hasAttempted(_ meetingID: UUID) -> Bool {
+        storedIDs.contains(meetingID.uuidString)
+    }
+
+    func markAttempted(_ meetingID: UUID) {
+        let id = meetingID.uuidString
+        var ids = storedIDs
+        guard !ids.contains(id) else { return }
+        ids.append(id)
+        defaults.set(ids, forKey: Self.defaultsKey)
+    }
+
+    /// The meeting's run completed: nothing is left to protect against, and
+    /// the persisted list does not keep growing.
+    func clearAttempt(_ meetingID: UUID) {
+        let id = meetingID.uuidString
+        var ids = storedIDs
+        guard ids.contains(id) else { return }
+        ids.removeAll { $0 == id }
+        defaults.set(ids, forKey: Self.defaultsKey)
+    }
+
+    private var storedIDs: [String] {
+        defaults.stringArray(forKey: Self.defaultsKey) ?? []
+    }
+}
+
+/// Spends a launch re-queue's one attempt when the meeting's run STARTS, not
+/// when it is queued: quitting again while the first re-queued meeting still
+/// runs must leave the ones behind it their attempt. The mark lands before the
+/// decode begins, so a recording that takes the app down is still tried only
+/// once, and a run that completes clears it.
+@MainActor
+final class TranscriptionRequeueTracker {
+    private let attempts: TranscriptionRequeueAttempts
+    /// Re-queued at this launch, run not started yet.
+    private var awaitingStart: Set<UUID> = []
+
+    init(attempts: TranscriptionRequeueAttempts) {
+        self.attempts = attempts
+    }
+
+    func hasAttempted(_ meetingID: UUID) -> Bool {
+        attempts.hasAttempted(meetingID)
+    }
+
+    /// Call before handing the meeting to `TranscriptionService`: a meeting
+    /// that starts at once reports its start synchronously.
+    func requeued(_ meetingID: UUID) {
+        awaitingStart.insert(meetingID)
+    }
+
+    func runStarted(_ meetingID: UUID) {
+        guard awaitingStart.remove(meetingID) != nil else { return }
+        attempts.markAttempted(meetingID)
+    }
+
+    func runSucceeded(_ meetingID: UUID) {
+        attempts.clearAttempt(meetingID)
+    }
+
+    /// Routes `service`'s run notifications here. The service keeps the
+    /// tracker alive.
+    func observe(_ service: TranscriptionService) {
+        service.runStarted = { meetingID in self.runStarted(meetingID) }
+        service.runSucceeded = { meetingID in self.runSucceeded(meetingID) }
     }
 }
 

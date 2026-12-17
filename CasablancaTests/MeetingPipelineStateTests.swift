@@ -8,6 +8,7 @@ final class MeetingPipelineStateTests: XCTestCase {
         isThisMeetingTranscribing: Bool = false,
         transcriptionProgress: Double = 0,
         isSummarizingThisMeeting: Bool = false,
+        isSummaryWaitingThisMeeting: Bool = false,
         summarizationPhase: SummarizationService.SummarizationPhase = .idle,
         summarizationStartedAt: Date? = nil,
         summarizationError: String? = nil,
@@ -24,6 +25,7 @@ final class MeetingPipelineStateTests: XCTestCase {
             isThisMeetingTranscribing: isThisMeetingTranscribing,
             transcriptionProgress: transcriptionProgress,
             isSummarizingThisMeeting: isSummarizingThisMeeting,
+            isSummaryWaitingThisMeeting: isSummaryWaitingThisMeeting,
             summarizationPhase: summarizationPhase,
             summarizationStartedAt: summarizationStartedAt,
             summarizationError: summarizationError,
@@ -187,6 +189,53 @@ final class MeetingPipelineStateTests: XCTestCase {
         XCTAssertEqual(p.stage, .done)
     }
 
+    // MARK: - Summary waiting for another meeting's summary
+
+    func testAWaitingSummaryIsAQuietCancellableSummarizeStage() {
+        // Another meeting's run is live: its phase and start time must not leak in.
+        let p = make(
+            isSummaryWaitingThisMeeting: true,
+            summarizationPhase: .retrying(attempt: 2, maxAttempts: 3),
+            summarizationStartedAt: Date(),
+            hasSummary: false,
+            autoSummarize: false
+        )
+        XCTAssertEqual(p.stage, .summarizing(startedAt: nil))
+        XCTAssertTrue(p.isActive, "the card shows")
+        XCTAssertTrue(p.isSummarizePending, "no spinner")
+        XCTAssertTrue(p.canCancelWaitingSummary)
+        XCTAssertEqual(p.statusText, "Waiting for another summary to finish")
+        XCTAssertEqual(p.chipState(for: .summarize), .pending)
+    }
+
+    func testAWaitingRegenerateShowsEvenWithASummaryAndAnOldError() {
+        let p = make(isSummaryWaitingThisMeeting: true, summarizationError: "old", hasSummary: true)
+        XCTAssertEqual(p.stage, .summarizing(startedAt: nil))
+        XCTAssertEqual(p.statusText, SummaryQueueCopy.waiting)
+    }
+
+    func testTheArmedAutoSummaryIsNotCancellable() {
+        let p = make(hasTranscript: true, hasSummary: false, autoSummarize: true)
+        XCTAssertTrue(p.isSummarizePending)
+        XCTAssertFalse(p.canCancelWaitingSummary, "nothing is queued, so there is nothing to cancel")
+        XCTAssertEqual(p.statusText, "Waiting to summarize…")
+    }
+
+    func testRunningTakesPriorityOverWaiting() {
+        let started = Date()
+        let p = make(isSummarizingThisMeeting: true, isSummaryWaitingThisMeeting: true, summarizationStartedAt: started)
+        XCTAssertEqual(p.stage, .summarizing(startedAt: started))
+        XCTAssertFalse(p.canCancelWaitingSummary)
+    }
+
+    func testSummaryTabContent() {
+        XCTAssertEqual(SummaryTabContent.decide(isSummarizing: true, isWaiting: true, hasSummary: true), .generating)
+        XCTAssertEqual(SummaryTabContent.decide(isSummarizing: false, isWaiting: true, hasSummary: true), .waiting)
+        XCTAssertEqual(SummaryTabContent.decide(isSummarizing: false, isWaiting: true, hasSummary: false), .waiting)
+        XCTAssertEqual(SummaryTabContent.decide(isSummarizing: false, isWaiting: false, hasSummary: true), .summary)
+        XCTAssertEqual(SummaryTabContent.decide(isSummarizing: false, isWaiting: false, hasSummary: false), .empty)
+    }
+
     // MARK: - Retrying surfaces
 
     func testRetryingSurfacesInStatusText() {
@@ -319,6 +368,52 @@ final class MeetingPipelineStateTests: XCTestCase {
         XCTAssertEqual(StaleProcessingRecovery.recoveredStatus(
             currentStatus: .processing, hasTranscript: false, hasUserNotes: false, isAnyPipelineActive: false
         ), .completed)
+    }
+
+    // MARK: - Stale .processing re-queue at launch (pure)
+
+    func testStaleMeetingWithRecordingAndNoTranscriptIsRequeued() {
+        XCTAssertTrue(StaleProcessingRequeue.shouldRequeue(
+            hasRecordingFile: true, hasTranscript: false, alreadyAttempted: false
+        ))
+    }
+
+    func testStaleMeetingWithATranscriptGoesThroughRecovery() {
+        XCTAssertFalse(StaleProcessingRequeue.shouldRequeue(
+            hasRecordingFile: true, hasTranscript: true, alreadyAttempted: false
+        ))
+    }
+
+    func testStaleMeetingWithoutItsRecordingGoesThroughRecovery() {
+        XCTAssertFalse(StaleProcessingRequeue.shouldRequeue(
+            hasRecordingFile: false, hasTranscript: false, alreadyAttempted: false
+        ))
+    }
+
+    func testStaleMeetingAlreadyRequeuedOnceGoesThroughRecovery() {
+        // A recording that crashes the app on every attempt must not crash it
+        // on every launch too.
+        XCTAssertFalse(StaleProcessingRequeue.shouldRequeue(
+            hasRecordingFile: true, hasTranscript: false, alreadyAttempted: true
+        ))
+    }
+
+    func testRequeueAttemptsArePersistedPerMeeting() throws {
+        let suiteName = "requeue-attempts-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let attempted = UUID()
+        let other = UUID()
+
+        TranscriptionRequeueAttempts(defaults: defaults).markAttempted(attempted)
+
+        let reloaded = TranscriptionRequeueAttempts(defaults: defaults)
+        XCTAssertTrue(reloaded.hasAttempted(attempted), "The attempt survives into the next launch")
+        XCTAssertFalse(reloaded.hasAttempted(other))
+        XCTAssertEqual(
+            defaults.stringArray(forKey: "transcriptionRequeueAttemptedMeetingIDs"),
+            [attempted.uuidString]
+        )
     }
 
     // MARK: - Stuck recording/paused recovery (pure)

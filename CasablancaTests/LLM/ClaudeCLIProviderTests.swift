@@ -93,20 +93,53 @@ final class ClaudeCLIProviderTests: XCTestCase {
         }
     }
 
-    /// Transient by design: a timeout is the one failure where rerunning plausibly
-    /// succeeds. It is only reachable from a retrying call site — `SummarizationService`
-    /// and `MeetingChatService` wrap `generate` in `LLMRetryPolicy`, so a timeout there
-    /// costs up to `maxAttempts` billed generations. `TerminologyService` calls
-    /// `generate` bare, and does not send this provider a transcript at all.
-    func testGenerateTimeoutIsTransientNetworkFailure() async {
+    /// Not transient: rerunning sends the identical prompt to a call that already
+    /// ran for the whole budget, so a retry would most likely time out the same way
+    /// and turn one stuck step into `maxAttempts` × the timeout. The message still
+    /// says what happened and after how long.
+    func testGenerateTimeoutIsNonTransientAndSaysHowLongItWaited() async {
         let runner = FakeCommandRunner.throwing(CommandRunError.timedOut)
         await XCTAssertThrowsErrorAsync(try await generate(with: runner)) { error in
-            guard case LLMProviderError.requestFailed(_, let kind, _) = error else {
+            guard case LLMProviderError.requestFailed(_, let kind, let message) = error else {
                 return XCTFail("expected requestFailed, got \(error)")
             }
-            XCTAssertEqual(kind, .network(.timedOut))
-            XCTAssertEqual((error as? LLMProviderError)?.isTransient, true)
+            XCTAssertEqual(kind, .processTimedOut)
+            XCTAssertEqual((error as? LLMProviderError)?.isTransient, false)
+            XCTAssertEqual(message, "Claude Code did not respond within 60 seconds.")
+            XCTAssertEqual(error.localizedDescription, "Claude Code did not respond within 60 seconds.")
         }
+    }
+
+    /// The point of the mapping: under the retry policy every caller uses, a Claude
+    /// Code timeout costs one attempt, while a local model's timeout (a connection
+    /// blip as often as a slow model) still gets its retries.
+    func testUnderRetryPolicyAClaudeTimeoutRunsOnceWhileAnOllamaTimeoutRunsThreeTimes() async {
+        let policy = LLMRetryPolicy(maxAttempts: 3, baseDelay: 0, sleep: { _ in })
+
+        let runner = FakeCommandRunner.throwing(CommandRunError.timedOut)
+        let claude = makeProvider(runner: runner)
+        var claudeRetries: [Int] = []
+        await XCTAssertThrowsErrorAsync(
+            try await policy.withRetry(onAttempt: { claudeRetries.append($0) }) {
+                try await claude.generate(prompt: "p", temperature: nil, timeout: 300, truncated: nil)
+            }
+        )
+        XCTAssertEqual(runner.allCalls.count, 1, "a Claude Code timeout must not be retried")
+        XCTAssertEqual(claudeRetries, [])
+
+        defer { MockURLProtocol.reset() }
+        let ollamaRequests = OSAllocatedUnfairLock(initialState: 0)
+        MockURLProtocol.requestHandler = { _ in
+            ollamaRequests.withLock { $0 += 1 }
+            throw URLError(.timedOut)
+        }
+        let ollama = OllamaProvider(endpoint: "http://x", model: "m", urlSession: MockURLProtocol.makeSession())
+        await XCTAssertThrowsErrorAsync(
+            try await policy.withRetry {
+                try await ollama.generate(prompt: "p", temperature: nil, timeout: 10, truncated: nil)
+            }
+        )
+        XCTAssertEqual(ollamaRequests.withLock { $0 }, 3, "an Ollama timeout still gets its retries")
     }
 
     /// The opposite of a timeout: the CLI already ran the generation and only its

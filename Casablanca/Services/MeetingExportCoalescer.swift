@@ -173,6 +173,13 @@ extension MeetingExportCoalescer {
     /// Checked when the run starts: a meeting deleted (or soft-deleted) while
     /// its export waited is never exported, and its deleted model is not read.
     private func canExport(_ meeting: Meeting) -> Bool {
+        isLive(meeting)
+    }
+
+    /// Still in its context, not deleted and not soft-deleted. The one notion
+    /// of "live" the queues share: the summary and transcription queues check
+    /// it when a waiting meeting's turn comes.
+    func isLive(_ meeting: Meeting) -> Bool {
         meeting.modelContext != nil && !meeting.isDeleted && !isPendingDeletion(meeting.id)
     }
 }

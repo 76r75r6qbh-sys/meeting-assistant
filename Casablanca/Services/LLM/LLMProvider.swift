@@ -11,6 +11,11 @@ enum LLMFailureKind: Equatable {
     case malformedResponse
     /// The backend returned a well-formed response carrying an explicit error.
     case backendError
+    /// A locally launched process (the `claude` CLI) ran past its deadline and was
+    /// stopped. Distinct from `.network(.timedOut)` because rerunning it sends the
+    /// identical prompt to a call that already used its whole budget: it would most
+    /// likely time out the same way, so it is not retried.
+    case processTimedOut
 }
 
 enum LLMProviderError: LocalizedError {
@@ -39,8 +44,8 @@ enum LLMProviderError: LocalizedError {
     ]
 
     /// Whether retrying the same request could plausibly succeed. Network blips
-    /// and 5xx/408/429 are transient; 4xx (other than 408/429), malformed bodies
-    /// and explicit backend errors are not.
+    /// and 5xx/408/429 are transient; 4xx (other than 408/429), malformed bodies,
+    /// explicit backend errors and a timed-out CLI process are not.
     var isTransient: Bool {
         guard case .requestFailed(_, let kind, _) = self else { return false }
         switch kind {
@@ -51,7 +56,7 @@ enum LLMProviderError: LocalizedError {
             return Self.transientNetworkCodes.contains(code)
         case .httpStatus(let code):
             return Self.transientStatusCodes.contains(code)
-        case .malformedResponse, .backendError:
+        case .malformedResponse, .backendError, .processTimedOut:
             return false
         }
     }
@@ -74,9 +79,8 @@ protocol LLMProvider {
     /// The call sites were written against a local model on this Mac, where a
     /// generation starts producing tokens immediately. A provider that pays a
     /// per-call round trip to a frontier model needs a longer budget, and a
-    /// timeout there is not free: it maps to `.network(.timedOut)`, which
-    /// `LLMRetryPolicy` retries, so an over-tight budget buys three failed
-    /// generations instead of one slow success.
+    /// timeout there is not free: an over-tight budget turns a slow success into
+    /// a failed (and billed) generation.
     var preferredTimeout: TimeInterval? { get }
 
     /// Whether a whole transcript may be sent to this provider to be echoed back

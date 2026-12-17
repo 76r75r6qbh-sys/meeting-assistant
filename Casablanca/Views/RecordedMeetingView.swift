@@ -153,10 +153,10 @@ struct RecordedMeetingView: View {
         }
         .alert("Summary Error", isPresented: summaryErrorBinding) {
             Button("OK", role: .cancel) {
-                summarizationService.clearError()
+                summarizationService.clearError(for: meeting.id)
             }
         } message: {
-            Text(summarizationService.errorMessage ?? "Unable to summarize the meeting.")
+            Text(summarizationService.error(for: meeting.id) ?? "Unable to summarize the meeting.")
         }
     }
 
@@ -168,7 +168,10 @@ struct RecordedMeetingView: View {
 
             // Above the tab switch, so it shows on the Transcript tab where
             // speakers are renamed as well as on the Summary tab.
-            if summaryOffer.offerRegenerateSummary(for: meeting, isSummarizing: summarizationService.isSummarizing) {
+            if summaryOffer.offerRegenerateSummary(
+                for: meeting,
+                isSummarizing: isSummarizingThisMeeting || isSummaryWaitingThisMeeting
+            ) {
                 SummaryRegenerationBanner(
                     canRegenerate: canSummarize,
                     onRegenerate: regenerateSummaryWithNames,
@@ -184,15 +187,17 @@ struct RecordedMeetingView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
-            if shouldShowPipelineCard {
+            // Built once per render (it reads several services).
+            let pipeline = pipelinePresentation
+            if Self.shouldShowPipelineCard(pipeline) {
                 ProcessingStatusCard(
-                    presentation: pipelinePresentation,
-                    transcriptionProgress: transcriptionService.progress,
+                    presentation: pipeline,
+                    transcriptionProgress: transcriptionProgressOfThisMeeting,
                     summarizationStartedAt: summarizationService.summarizationStartedAt,
                     onCancel: cancelActiveStage,
                     onRetry: retryFailedStage,
                     onDismissError: dismissPipelineError,
-                    onDismissWarning: { summarizationService.clearWarning() }
+                    onDismissWarning: { summarizationService.clearWarning(for: meeting.id) }
                 )
             }
 
@@ -201,6 +206,7 @@ struct RecordedMeetingView: View {
                 MeetingSummaryTab(
                     meeting: meeting,
                     isSummarizing: isSummarizingThisMeeting,
+                    isWaiting: isSummaryWaitingThisMeeting,
                     statusMessage: summarizationService.statusMessage,
                     canSummarize: canSummarize,
                     onSummarize: {
@@ -289,17 +295,18 @@ struct RecordedMeetingView: View {
     private var pipelinePresentation: MeetingPipelinePresentation {
         MeetingPipelinePresentation(
             isThisMeetingTranscribing: isTranscribingThisMeeting,
-            transcriptionProgress: transcriptionService.progress,
+            transcriptionProgress: transcriptionProgressOfThisMeeting,
             isSummarizingThisMeeting: isSummarizingThisMeeting,
+            isSummaryWaitingThisMeeting: isSummaryWaitingThisMeeting,
             summarizationPhase: summarizationService.phase,
             summarizationStartedAt: summarizationService.summarizationStartedAt,
-            summarizationError: summarizationService.errorMessage,
-            summarizationWarning: summarizationService.warningMessage,
+            summarizationError: summarizationService.error(for: meeting.id),
+            summarizationWarning: summarizationService.warning(for: meeting.id),
             summarizationProviderName: summarizationService.providerDisplayName,
             autoExportFailure: exportStatusCenter.failure(for: meeting.id),
             meetingStatus: meeting.status,
-            hasTranscript: meeting.transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
-            hasSummary: meeting.summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+            hasTranscript: meeting.transcript.containsNonWhitespace,
+            hasSummary: meeting.summary.containsNonWhitespace,
             autoSummarize: autoSummarizeAfterTranscription,
             autoExport: autoExportEnabled
         )
@@ -307,17 +314,26 @@ struct RecordedMeetingView: View {
 
     /// True while this meeting is the one actively transcribing. Transcription is
     /// app-wide and ordinarily runs in TranscriptionView, but the meeting carries
-    /// `.processing` for its duration, so we scope by that + the service flag.
+    /// `.processing` for its duration, so we scope by that + the service's
+    /// running meeting (a queued meeting is `.processing` too, but not running).
     private var isTranscribingThisMeeting: Bool {
-        transcriptionService.isTranscribing && meeting.status == .processing
+        transcriptionService.transcribingMeetingID == meeting.id && meeting.status == .processing
+    }
+
+    /// `progress` changes every 400 ms while any meeting transcribes, so it is
+    /// read only for the meeting that is transcribing: read unconditionally,
+    /// every other meeting's view re-rendered on each tick. Only the
+    /// `.transcribing` stage shows it, and only this meeting gets that stage.
+    private var transcriptionProgressOfThisMeeting: Double {
+        isTranscribingThisMeeting ? transcriptionService.progress : 0
     }
 
     private func cancelActiveStage() {
         switch pipelinePresentation.stage {
         case .transcribing:
-            transcriptionService.cancel()
+            transcriptionService.cancel(meetingID: meeting.id)
         case .summarizing:
-            summarizationService.cancelBackgroundWork()
+            summarizationService.cancel(meetingID: meeting.id)
         default:
             break
         }
@@ -329,8 +345,8 @@ struct RecordedMeetingView: View {
         case .transcription:
             onTranscribe()
         case .summarization:
-            summarizationService.clearError()
-            summarizationService.clearWarning()
+            summarizationService.clearError(for: meeting.id)
+            summarizationService.clearWarning(for: meeting.id)
             summarizationService.summarizeInBackground(meeting: meeting, modelContext: modelContext)
         case .export:
             exportStatusCenter.clearFailure(for: meeting.id)
@@ -344,8 +360,8 @@ struct RecordedMeetingView: View {
         case .transcription:
             break
         case .summarization:
-            summarizationService.clearError()
-            summarizationService.clearWarning()
+            summarizationService.clearError(for: meeting.id)
+            summarizationService.clearWarning(for: meeting.id)
         case .export:
             exportStatusCenter.clearFailure(for: meeting.id)
         }
@@ -362,9 +378,13 @@ struct RecordedMeetingView: View {
             Button {
                 summarizationService.summarizeInBackground(meeting: meeting, modelContext: modelContext)
             } label: {
-                Label("Summarize", systemImage: isSummarizingThisMeeting ? "hourglass" : "sparkles")
+                Label(
+                    "Summarize",
+                    systemImage: isSummarizingThisMeeting || isSummaryWaitingThisMeeting ? "hourglass" : "sparkles"
+                )
             }
-            .disabled(!canSummarize || summarizationService.isSummarizing)
+            // Another meeting's summary does not turn this off: a request then waits its turn.
+            .disabled(!canSummarize || isSummarizingThisMeeting || isSummaryWaitingThisMeeting)
         case .export:
             Button {
                 exportMeeting()
@@ -380,20 +400,20 @@ struct RecordedMeetingView: View {
     }
 
     private var canSummarize: Bool {
-        meeting.transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false || hasNotes
+        meeting.transcript.containsNonWhitespace || hasNotes
     }
 
     /// Whether there's anything to ground a chat answer on — a transcript or a
     /// summary. (Notes alone aren't enough signal for grounded Q&A; the summary
     /// captures notes anyway.)
     private var hasGroundingContent: Bool {
-        meeting.transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            || meeting.summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        meeting.transcript.containsNonWhitespace
+            || meeting.summary.containsNonWhitespace
     }
 
     private var canExport: Bool {
-        meeting.summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            || meeting.transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        meeting.summary.containsNonWhitespace
+            || meeting.transcript.containsNonWhitespace
             || hasNotes
     }
 
@@ -419,17 +439,21 @@ struct RecordedMeetingView: View {
     /// meeting — the service is app-wide, so other meetings' detail views must
     /// not show this one's "generating…" state.
     private var isSummarizingThisMeeting: Bool {
-        summarizationService.isSummarizing
-            && summarizationService.summarizingMeetingID == meeting.id
+        summarizationService.isSummarizing(meeting.id)
+    }
+
+    /// True while this meeting's summary waits for another meeting's to end.
+    private var isSummaryWaitingThisMeeting: Bool {
+        summarizationService.isPending(meeting.id)
     }
 
     /// Show the pipeline card whenever a stage is active, there's an error to
     /// surface (incl. auto-export failures), or there's a non-fatal warning to
     /// show (a success-with-caveat). Otherwise `.done`/`.idle` hide it.
-    private var shouldShowPipelineCard: Bool {
-        pipelinePresentation.isActive
-            || pipelinePresentation.hasError
-            || pipelinePresentation.warning != nil
+    private static func shouldShowPipelineCard(_ pipeline: MeetingPipelinePresentation) -> Bool {
+        pipeline.isActive
+            || pipeline.hasError
+            || pipeline.warning != nil
     }
 
     private var canReapplyTerminology: Bool {
@@ -441,9 +465,9 @@ struct RecordedMeetingView: View {
 
     private var primaryToolbarAction: ReviewPrimaryAction? {
         reviewPrimaryAction(
-            hasTranscript: meeting.transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+            hasTranscript: meeting.transcript.containsNonWhitespace,
             hasRecording: recordingURL != nil,
-            hasSummary: meeting.summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+            hasSummary: meeting.summary.containsNonWhitespace,
             canSummarize: canSummarize,
             canExport: canExport
         )
@@ -451,10 +475,10 @@ struct RecordedMeetingView: View {
 
     private var summaryErrorBinding: Binding<Bool> {
         Binding(
-            get: { summarizationService.errorMessage != nil },
+            get: { summarizationService.error(for: meeting.id) != nil },
             set: { newValue in
                 if !newValue {
-                    summarizationService.clearError()
+                    summarizationService.clearError(for: meeting.id)
                 }
             }
         )
@@ -525,7 +549,7 @@ struct RecordedMeetingView: View {
                 }
             }
 
-            if meeting.transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false, recordingURL != nil {
+            if meeting.transcript.containsNonWhitespace, recordingURL != nil {
                 Button {
                     onTranscribe()
                 } label: {
@@ -601,23 +625,7 @@ struct RecordedMeetingView: View {
         automaticSummaryTriggeredFor = meeting.id
         // Runs in a service-owned background task — keeps going if the user
         // leaves this screen, and silently saves extracted to-dos on completion.
-        summarizationService.summarizeInBackground(meeting: meeting, modelContext: modelContext)
-    }
-}
-
-/// Whether the detail view should request the automatic summary for a meeting.
-/// Pure, so the per-meeting rule is testable without SwiftUI.
-enum AutomaticSummaryTrigger {
-    static func shouldTrigger(
-        meetingID: UUID,
-        alreadyTriggeredFor: UUID?,
-        isEnabled: Bool,
-        transcript: String?,
-        summary: String?
-    ) -> Bool {
-        guard isEnabled, alreadyTriggeredFor != meetingID else { return false }
-        let hasTranscript = transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        let hasSummary = summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        return hasTranscript && !hasSummary
+        // Automatic, so a turn that comes after waiting is checked again.
+        summarizationService.requestAutomaticSummary(meeting: meeting, modelContext: modelContext)
     }
 }

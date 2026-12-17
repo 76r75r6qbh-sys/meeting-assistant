@@ -12,6 +12,44 @@ enum SpeakerClipSelector {
     /// Longest sample played, in seconds.
     static let maxClipDuration = 5.0
 
+    /// The two speaker-track paths of a meeting (the plain stored strings).
+    struct Tracks: Equatable {
+        var micPath: String?
+        var systemPath: String?
+
+        @MainActor
+        init(meeting: Meeting) {
+            micPath = meeting.micTrackFileURL
+            systemPath = meeting.systemTrackFileURL
+        }
+
+        /// The track a source was recorded on: the mic track for
+        /// `.microphone` and `.room`, the system track for `.system`.
+        func path(for source: SpeakerSource) -> String? {
+            switch source {
+            case .microphone, .room: return micPath
+            case .system: return systemPath
+            }
+        }
+    }
+
+    /// ``clip(for:speakers:segments:tracks:sourceOverrides:)`` with the
+    /// meeting's own speakers, segments and tracks (each decoded on access).
+    @MainActor
+    static func clip(
+        for speakerID: String,
+        meeting: Meeting,
+        sourceOverrides: [String: SpeakerSource] = [:]
+    ) -> SpeakerClip? {
+        clip(
+            for: speakerID,
+            speakers: meeting.speakers,
+            segments: meeting.speakerSegments,
+            tracks: Tracks(meeting: meeting),
+            sourceOverrides: sourceOverrides
+        )
+    }
+
     /// The speaker's longest segment (the earliest on ties), at most five
     /// seconds of it, in the track that segment was heard on: the mic track for
     /// `.microphone` and `.room`, the system track for `.system`. A segment's
@@ -19,15 +57,16 @@ enum SpeakerClipSelector {
     /// `segmentSources`, written by a cross-source merge) says otherwise.
     /// `nil` when the speaker has no segments or that track file is gone (the
     /// user does not keep speaker tracks, or an old meeting).
-    @MainActor
     static func clip(
         for speakerID: String,
-        meeting: Meeting,
+        speakers: [SpeakerInfo],
+        segments: [SpeakerSegment],
+        tracks: Tracks,
         sourceOverrides: [String: SpeakerSource] = [:]
     ) -> SpeakerClip? {
-        guard let speaker = meeting.speakers.first(where: { $0.id == speakerID }) else { return nil }
+        guard let speaker = speakers.first(where: { $0.id == speakerID }) else { return nil }
         var longest: SpeakerSegment?
-        for segment in meeting.speakerSegments where segment.speakerID == speakerID {
+        for segment in segments where segment.speakerID == speakerID {
             if segment.end - segment.start > (longest.map { $0.end - $0.start } ?? 0) {
                 longest = segment
             }
@@ -35,7 +74,7 @@ enum SpeakerClipSelector {
         guard let longest else { return nil }
 
         let source = sourceOverrides[segmentKey(longest)] ?? speaker.source
-        guard let path = trackPath(for: source, meeting: meeting), FileManager.default.fileExists(atPath: path) else { return nil }
+        guard let path = tracks.path(for: source), FileManager.default.fileExists(atPath: path) else { return nil }
         return SpeakerClip(
             url: URL(fileURLWithPath: path),
             start: longest.start,
@@ -46,11 +85,8 @@ enum SpeakerClipSelector {
     /// Most speech "Remember voice…" embeds, in seconds.
     static let maxVoiceSampleDuration = 30.0
 
-    /// What "Remember voice…" embeds: the speaker's longest segments on the
-    /// speaker's own track (segments a cross-source merge brought in from the
-    /// other track are left out), up to `maxDuration` seconds in all, the last
-    /// one cut short; ranges in time order. `nil` when that track file is
-    /// gone or the speaker has no segments on it.
+    /// ``voiceSample(for:speakers:segments:tracks:sourceOverrides:maxDuration:)``
+    /// with the meeting's own speakers, segments and tracks.
     @MainActor
     static func voiceSample(
         for speakerID: String,
@@ -58,14 +94,37 @@ enum SpeakerClipSelector {
         sourceOverrides: [String: SpeakerSource] = [:],
         maxDuration: Double = maxVoiceSampleDuration
     ) -> (url: URL, ranges: [ClosedRange<Double>])? {
-        guard let speaker = meeting.speakers.first(where: { $0.id == speakerID }),
-              let path = trackPath(for: speaker.source, meeting: meeting),
+        voiceSample(
+            for: speakerID,
+            speakers: meeting.speakers,
+            segments: meeting.speakerSegments,
+            tracks: Tracks(meeting: meeting),
+            sourceOverrides: sourceOverrides,
+            maxDuration: maxDuration
+        )
+    }
+
+    /// What "Remember voice…" embeds: the speaker's longest segments on the
+    /// speaker's own track (segments a cross-source merge brought in from the
+    /// other track are left out), up to `maxDuration` seconds in all, the last
+    /// one cut short; ranges in time order. `nil` when that track file is
+    /// gone or the speaker has no segments on it.
+    static func voiceSample(
+        for speakerID: String,
+        speakers: [SpeakerInfo],
+        segments: [SpeakerSegment],
+        tracks: Tracks,
+        sourceOverrides: [String: SpeakerSource] = [:],
+        maxDuration: Double = maxVoiceSampleDuration
+    ) -> (url: URL, ranges: [ClosedRange<Double>])? {
+        guard let speaker = speakers.first(where: { $0.id == speakerID }),
+              let path = tracks.path(for: speaker.source),
               FileManager.default.fileExists(atPath: path)
         else { return nil }
-        let onTrack = meeting.speakerSegments.filter { segment in
+        let onTrack = segments.filter { segment in
             segment.speakerID == speakerID
                 && segment.end > segment.start
-                && trackPath(for: sourceOverrides[segmentKey(segment)] ?? speaker.source, meeting: meeting) == path
+                && tracks.path(for: sourceOverrides[segmentKey(segment)] ?? speaker.source) == path
         }
         // Longest first; the earlier one on ties.
         let longestFirst = onTrack.sorted { lhs, rhs in
@@ -81,16 +140,6 @@ enum SpeakerClipSelector {
         }
         guard !ranges.isEmpty else { return nil }
         return (URL(fileURLWithPath: path), ranges.sorted { $0.lowerBound < $1.lowerBound })
-    }
-
-    /// The track a source was recorded on: the mic track for `.microphone`
-    /// and `.room`, the system track for `.system`.
-    @MainActor
-    private static func trackPath(for source: SpeakerSource, meeting: Meeting) -> String? {
-        switch source {
-        case .microphone, .room: return meeting.micTrackFileURL
-        case .system: return meeting.systemTrackFileURL
-        }
     }
 
     /// A segment's identity in the sidecar: its time range to the millisecond.

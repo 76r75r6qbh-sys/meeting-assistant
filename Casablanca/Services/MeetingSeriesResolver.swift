@@ -71,7 +71,13 @@ enum MeetingSeriesResolver {
         // title with a calendar meeting should not be linked to it).
         let key = normalizedTitle(meeting.title)
         guard !key.isEmpty else { return [] }
-        let descriptor = FetchDescriptor<Meeting>()
+        // `propertiesToFetch` names only the columns this filter and the
+        // callers' date ordering read. This is a request the framework
+        // currently ignores: on macOS 27.2 SwiftData was observed to select
+        // every column regardless. Kept because it is harmless and the results
+        // are identical.
+        var descriptor = FetchDescriptor<Meeting>()
+        descriptor.propertiesToFetch = [\.id, \.title, \.date, \.calendarEventID]
         let all = (try? context.fetch(descriptor)) ?? []
         return all.filter { candidate in
             let id = candidate.calendarEventID

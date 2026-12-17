@@ -9,27 +9,69 @@ enum ObsidianTodoSyncService {
         fileManager: FileManager = .default
     ) throws {
         guard AppPreferences.prepTodoStorage(in: userDefaults) == .obsidian else { return }
+        let start = ContinuousClock.now
         try bootstrapLegacyGenericTodos(in: modelContext, userDefaults: userDefaults, fileManager: fileManager)
         // One fetch for the whole refresh: upserts look rows up by id here
         // instead of fetching every TodoItem per task.
         let index = try TodoIndex(modelContext)
+        var meetingsVisited = 0
+        // One line per run, also when a meeting failed, so a slow refresh can
+        // be measured. The counts only observe what the sync already does.
+        defer {
+            let counts = index.counts
+            Log.persistence.notice(
+                """
+                Todo sync took \(elapsedMilliseconds(since: start), privacy: .public) ms: \
+                \(meetingsVisited, privacy: .public) meeting(s), \
+                \(counts.noteFilesRead, privacy: .public) note file(s) read, \
+                \(counts.inserted, privacy: .public) inserted, \
+                \(counts.updated, privacy: .public) updated, \
+                \(counts.deleted, privacy: .public) deleted
+                """
+            )
+        }
         try syncGenericTodos(in: modelContext, index: index, userDefaults: userDefaults, fileManager: fileManager)
 
         // One unreadable or unwritable meeting file must not stop the others
         // from syncing: log it, carry on, and report the first failure at the end.
         var firstError: Error?
-        let meetings = try modelContext.fetch(FetchDescriptor<Meeting>())
-        for meeting in meetings {
-            do {
-                try refreshTodos(for: meeting, in: modelContext, index: index, userDefaults: userDefaults, fileManager: fileManager)
-            } catch {
-                Log.persistence.error(
-                    "Todo sync failed for meeting \(meeting.id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)"
-                )
-                firstError = firstError ?? error
+        do {
+            for meeting in try modelContext.fetch(meetingsToSync()) {
+                meetingsVisited += 1
+                do {
+                    try refreshTodos(for: meeting, in: modelContext, index: index, userDefaults: userDefaults, fileManager: fileManager)
+                } catch {
+                    Log.persistence.error(
+                        "Todo sync failed for meeting \(meeting.id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    )
+                    firstError = firstError ?? error
+                }
             }
+        } catch {
+            firstError = firstError ?? error
         }
+        // One save for the whole refresh, also when a meeting failed, so the
+        // others persist. An unchanged vault leaves nothing to save.
+        try saveIfChanged(modelContext)
         if let firstError { throw firstError }
+    }
+
+    /// Every meeting. `propertiesToFetch` names the stored properties the sync
+    /// reads: `id` (row matching, logging), `title` and `date` (the note file
+    /// names, `ObsidianMeetingFiles.meetingFiles`). This is a request the
+    /// framework currently ignores: on macOS 27.2 SwiftData was observed to
+    /// select every column regardless, transcript, summary and speaker data
+    /// included. It is kept because it is harmless and the results are
+    /// identical.
+    private static func meetingsToSync() -> FetchDescriptor<Meeting> {
+        var descriptor = FetchDescriptor<Meeting>()
+        descriptor.propertiesToFetch = [\.id, \.title, \.date]
+        return descriptor
+    }
+
+    private static func saveIfChanged(_ modelContext: ModelContext) throws {
+        guard modelContext.hasChanges else { return }
+        try modelContext.save()
     }
 
     static func refreshTodos(
@@ -46,8 +88,11 @@ enum ObsidianTodoSyncService {
             userDefaults: userDefaults,
             fileManager: fileManager
         )
+        try saveIfChanged(modelContext)
     }
 
+    /// Syncs one meeting's note files into `modelContext` without saving;
+    /// the caller saves.
     private static func refreshTodos(
         for meeting: Meeting,
         in modelContext: ModelContext,
@@ -59,7 +104,8 @@ enum ObsidianTodoSyncService {
             return
         }
 
-        try fileManager.createDirectory(at: files.notesDirectory, withIntermediateDirectories: true)
+        // No directory is created here: reading needs none, and every write
+        // below creates the directory it writes into.
         try bootstrapLegacyMeetingTodos(
             for: meeting,
             files: files,
@@ -84,7 +130,6 @@ enum ObsidianTodoSyncService {
             in: modelContext,
             index: index
         )
-        try modelContext.save()
     }
 
     static func createGenericTodo(
@@ -313,10 +358,12 @@ enum ObsidianTodoSyncService {
             todo.sourceFilePath = files.canonicalTodoWriteURL.path
         }
 
+        // Not saved here: the caller's save covers it. A crash before that
+        // save is safe: the next run finds these ids in the file and tracks
+        // the rows against it again.
         if markdown != original {
             try markdown.write(to: files.canonicalTodoWriteURL, atomically: true, encoding: .utf8)
         }
-        try modelContext.save()
     }
 
     private static func syncGenericTodos(
@@ -347,7 +394,6 @@ enum ObsidianTodoSyncService {
             in: modelContext,
             index: index
         )
-        try modelContext.save()
     }
 
     private static func syncMeetingFiles(
@@ -375,6 +421,7 @@ enum ObsidianTodoSyncService {
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
                 continue
             }
+            index.counts.noteFilesRead += 1
             guard !markdown.isEmpty else { continue }
             scannedPaths.insert(url.path)
             let (updatedMarkdown, assignedTasks) = ObsidianTodoMarkdown.assigningMissingTaskIDs(markdown)
@@ -398,14 +445,33 @@ enum ObsidianTodoSyncService {
     /// with the inserts and deletes the refresh makes.
     private final class TodoIndex {
         private(set) var byID: [UUID: TodoItem]
+        /// What the refresh did, for `refreshAllTodos`' timing line only.
+        var counts = SyncCounts()
 
         init(_ modelContext: ModelContext) throws {
             let todos = try modelContext.fetch(FetchDescriptor<TodoItem>())
             byID = Dictionary(todos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         }
 
-        func insert(_ todo: TodoItem) { byID[todo.id] = todo }
-        func remove(_ todo: TodoItem) { byID[todo.id] = nil }
+        func insert(_ todo: TodoItem) {
+            byID[todo.id] = todo
+            counts.inserted += 1
+        }
+
+        func remove(_ todo: TodoItem) {
+            byID[todo.id] = nil
+            counts.deleted += 1
+        }
+    }
+
+    private struct SyncCounts {
+        /// Meeting note files read (prep and notes candidates), empty ones included.
+        var noteFilesRead = 0
+        var inserted = 0
+        /// Existing rows the vault changed: a moved, ticked or re-accepted row,
+        /// or a line edited outside Casablanca.
+        var updated = 0
+        var deleted = 0
     }
 
     private static func upsertTask(
@@ -418,11 +484,29 @@ enum ObsidianTodoSyncService {
         guard let id = task.id else { return }
 
         if let existing = index.byID[id] {
-            existing.isCompleted = task.isCompleted
-            existing.sourceFilePath = sourceFilePath
-            existing.meeting = meeting
+            // Each field is assigned only when it differs: assigning an equal
+            // value still dirties the context, and an unchanged vault must
+            // leave nothing to save. The same comparison counts the update.
+            var fieldsChange = false
+            if existing.isCompleted != task.isCompleted {
+                existing.isCompleted = task.isCompleted
+                fieldsChange = true
+            }
+            if existing.sourceFilePath != sourceFilePath {
+                existing.sourceFilePath = sourceFilePath
+                fieldsChange = true
+            }
+            if existing.meeting?.id != meeting?.id {
+                existing.meeting = meeting
+                fieldsChange = true
+            }
             // A file never holds proposed rows: a row found in one is accepted.
-            existing.status = .accepted
+            // Compared raw, so an unknown raw value (read as accepted) is still
+            // rewritten as before.
+            if existing.statusRaw != TodoStatus.accepted.rawValue {
+                existing.status = .accepted
+                fieldsChange = true
+            }
             // A row that already renders to this line is left alone, whatever
             // the parse made of it: a summary-tab to-do storing the whole
             // bullet (`Joris — Plan de demo [00:20]`), an unassigned
@@ -432,8 +516,10 @@ enum ObsidianTodoSyncService {
                 owner: task.owner, due: task.due, timestamp: task.timestamp, link: task.link
             )
             if existing.text + ObsidianTodoMarkdown.suffix(for: existing) == lineText {
+                if fieldsChange { index.counts.updated += 1 }
                 return
             }
+            index.counts.updated += 1
             // The line was edited outside Casablanca. Two ambiguous cases keep
             // the row's reading: an owner-less row whose text contains ` — `
             // (the parse took its tail for an owner), and an owner the line
@@ -512,8 +598,16 @@ enum ObsidianTodoSyncService {
         in modelContext: ModelContext,
         index: TodoIndex
     ) {
-        for todo in Array(index.byID.values)
+        // No file was scanned, so no row can be missing from one.
+        guard !sourcePaths.isEmpty else { return }
+        // The meeting's own rows, not every to-do in the app. Each must still
+        // belong to this meeting (a row moved to another meeting earlier in
+        // this refresh may linger in the inverse) and be the row the index
+        // holds for its id, so the candidates are exactly the index's rows
+        // for this meeting.
+        for todo in Array(meeting.todos)
         where todo.meeting?.id == meeting.id
+            && index.byID[todo.id] === todo
             && todo.status == .accepted
             && (todo.sourceFilePath.map(sourcePaths.contains) ?? false)
             && !importedIDs.contains(todo.id) {

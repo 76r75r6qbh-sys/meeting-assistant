@@ -236,6 +236,10 @@ final class AppModel {
     let summarizationService = SummarizationService()
     let terminologyService = TerminologyService()
     let exportStatusCenter = ExportStatusCenter()
+    /// Spends the launch re-queue's one attempt per meeting when its run starts.
+    @ObservationIgnored private let requeueTracker = TranscriptionRequeueTracker(
+        attempts: TranscriptionRequeueAttempts(defaults: .standard)
+    )
     let toastCenter = ToastCenter()
     let meetingListViewModel: MeetingListViewModel
     let updateService: UpdateService
@@ -265,6 +269,12 @@ final class AppModel {
     init() {
         meetingListViewModel = MeetingListViewModel(calendarService: calendarService)
         summarizationService.exportReporter = exportStatusCenter
+        // A meeting transcribed in the background is summarized without being
+        // opened: the pipeline asks, the summarization service runs or queues it.
+        transcriptionService.automaticSummaryRequester = { [summarizationService] meeting, modelContext in
+            summarizationService.requestAutomaticSummary(meeting: meeting, modelContext: modelContext)
+        }
+        requeueTracker.observe(transcriptionService)
         meetingStartNotifier = MeetingStartNotifier(calendarService: calendarService)
         recordingController = MeetingRecordingController(recordingService: recordingService)
 
@@ -276,7 +286,7 @@ final class AppModel {
         let summarization = summarizationService
         let probe = ClosureSafeToQuitProbe(
             isRecordingActive: { recording.isRecording },
-            isTranscriptionActive: { transcription.isTranscribing },
+            isTranscriptionActive: { transcription.hasWorkInFlight },
             isSummarizationActive: { summarization.isSummarizing }
         )
         let currentVersion: SemanticVersion
@@ -320,6 +330,7 @@ final class AppModel {
     /// menu bar; the gate turns those later calls into no-ops.
     func bootstrap(modelContext: ModelContext? = nil) async {
         guard bootstrapGate.claim() else { return }
+        let bootstrapStart = ContinuousClock.now
         // First and synchronous: before any suspension point, so an editor that
         // appears while the rest of bootstrap awaits already finds it.
         installRecordingInterruptionHandling()
@@ -333,6 +344,11 @@ final class AppModel {
         registerSentinelCleanup()
         installMeetingStartNotifications()
 
+        // Launch timings, for the one line logged at the end; nil = skipped.
+        var staleProcessingMs: Int?
+        var recordingRecoveryMs: Int?
+        var calendarFetchMs: Int?
+
         // One-shot recovery: meetings left mid-pipeline (`.processing`) by a
         // crash/force-quit would otherwise spin forever. Nothing is running at
         // launch, so downgrade them off `.processing`.
@@ -341,17 +357,25 @@ final class AppModel {
             // Stop) persist through the list view model; give it the context
             // now rather than relying on a view having appeared first.
             meetingListViewModel.setModelContext(modelContext)
+            let staleStart = ContinuousClock.now
             recoverStaleProcessingMeetings(modelContext: modelContext)
+            staleProcessingMs = elapsedMilliseconds(since: staleStart)
             // Then the recording half: session directories a crash left behind,
             // and the meetings stuck in `.recording`/`.pausedRecording` on top
             // of them. Nine orphaned directories and ten stuck meetings had
             // accumulated before this ran at launch.
+            let recordingRecoveryStart = ContinuousClock.now
             await recoverOrphanedRecordingSessions(modelContext: modelContext)
+            recordingRecoveryMs = elapsedMilliseconds(since: recordingRecoveryStart)
         }
 
+        let permissionsStart = ContinuousClock.now
         await permissionsManager.checkAll()
+        let permissionsMs = elapsedMilliseconds(since: permissionsStart)
         if calendarService.authorizationStatus == .fullAccess {
+            let calendarStart = ContinuousClock.now
             await calendarService.fetchUpcomingEvents()
+            calendarFetchMs = elapsedMilliseconds(since: calendarStart)
             calendarService.startMonitoringIfAuthorized()
         }
         // Schedule prompts for whatever is already loaded (fetchUpcomingEvents
@@ -362,6 +386,21 @@ final class AppModel {
         updateTeamsCallMonitoring()
         await applicationsLocationCheck.runOnceIfNeeded()
         updateService.startScheduling()
+        Log.persistence.notice(
+            """
+            Launch bootstrap took \(elapsedMilliseconds(since: bootstrapStart), privacy: .public) ms: \
+            stale-processing recovery \(Self.launchTiming(staleProcessingMs), privacy: .public), \
+            recording-session recovery \(Self.launchTiming(recordingRecoveryMs), privacy: .public), \
+            permissions check \(Self.launchTiming(permissionsMs), privacy: .public), \
+            calendar fetch \(Self.launchTiming(calendarFetchMs), privacy: .public)
+            """
+        )
+    }
+
+    /// One launch step's duration for the bootstrap timing line: `12 ms`, or
+    /// `skipped` when the step did not run (no store, no calendar access).
+    private static func launchTiming(_ milliseconds: Int?) -> String {
+        milliseconds.map { "\($0) ms" } ?? "skipped"
     }
 
     /// Creates the app-lifetime interruption handling and registers it for
@@ -387,18 +426,48 @@ final class AppModel {
     /// per `StaleProcessingRecovery` so they stop spinning and the detail view
     /// surfaces a Retry. Pipeline-active guard means it's safe to call any time,
     /// though at launch nothing should be running yet.
+    ///
+    /// First, though, a stale meeting with its recording and no transcript is
+    /// put back in the transcription queue (once per meeting ever, per
+    /// `StaleProcessingRequeue`) instead of being downgraded.
     private func recoverStaleProcessingMeetings(modelContext: ModelContext) {
-        let isAnyPipelineActive = transcriptionService.isTranscribing || summarizationService.isSummarizing
-        // Enum-typed stored properties don't filter reliably in SwiftData
-        // predicates, so fetch all and filter in memory — this is a one-shot at
-        // launch over a small set.
-        guard let all = try? modelContext.fetch(FetchDescriptor<Meeting>()) else { return }
-        let stale = all.filter { $0.status == .processing }
+        Self.recoverStaleProcessingMeetings(
+            modelContext: modelContext,
+            transcriptionService: transcriptionService,
+            isSummarizationActive: summarizationService.isSummarizing,
+            requeueTracker: requeueTracker,
+            terminologyService: terminologyService,
+            exportReporter: exportStatusCenter
+        )
+    }
+
+    /// The body of `recoverStaleProcessingMeetings(modelContext:)`, static so
+    /// the tests can run two launches against one store.
+    static func recoverStaleProcessingMeetings(
+        modelContext: ModelContext,
+        transcriptionService: TranscriptionService,
+        isSummarizationActive: Bool,
+        requeueTracker: TranscriptionRequeueTracker,
+        terminologyService: TerminologyService,
+        exportReporter: ExportStatusCenter?
+    ) {
+        let isAnyPipelineActive = transcriptionService.isTranscribing || isSummarizationActive
+        let stale = meetingsInProcessing(in: modelContext)
         guard !stale.isEmpty else { return }
 
         var recovered = 0
+        var requeued: [Meeting] = []
         for meeting in stale {
             let hasTranscript = meeting.transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            let hasRecordingFile = meeting.recordingFileURL.map { FileManager.default.fileExists(atPath: $0) } ?? false
+            if StaleProcessingRequeue.shouldRequeue(
+                hasRecordingFile: hasRecordingFile,
+                hasTranscript: hasTranscript,
+                alreadyAttempted: requeueTracker.hasAttempted(meeting.id)
+            ) {
+                requeued.append(meeting)
+                continue
+            }
             let hasUserNotes = !meeting.userNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if let newStatus = StaleProcessingRecovery.recoveredStatus(
                 currentStatus: meeting.status,
@@ -414,6 +483,37 @@ final class AppModel {
             try? modelContext.save()
             Log.persistence.notice("Recovered \(recovered) stale .processing meeting(s) on launch.")
         }
+        for meeting in requeued {
+            // The attempt is spent when this meeting's run starts (before its
+            // decode), not here: see `TranscriptionRequeueTracker`.
+            requeueTracker.requeued(meeting.id)
+            transcriptionService.transcribeInBackground(
+                meeting: meeting,
+                modelContext: modelContext,
+                terminologyService: terminologyService,
+                exportReporter: exportReporter
+            )
+        }
+        if !requeued.isEmpty {
+            Log.persistence.notice(
+                "Re-queued \(requeued.count, privacy: .public) stale .processing meeting(s) for transcription on launch."
+            )
+        }
+    }
+
+    /// The meetings stuck in `.processing`. Empty when the fetch fails.
+    ///
+    /// Enum-typed stored properties don't filter reliably in SwiftData
+    /// predicates, so fetch all and filter in memory — this is a one-shot at
+    /// launch over a small set. `propertiesToFetch` names only the columns the
+    /// filter reads, but this is a request the framework currently ignores: on
+    /// macOS 27.2 SwiftData was observed to select every column regardless. It
+    /// is kept because it is harmless and the results are identical.
+    static func meetingsInProcessing(in modelContext: ModelContext) -> [Meeting] {
+        var descriptor = FetchDescriptor<Meeting>()
+        descriptor.propertiesToFetch = [\.id, \.status]
+        guard let all = try? modelContext.fetch(descriptor) else { return [] }
+        return all.filter { $0.status == .processing }
     }
 
     /// Repairs the recording-session directories a crash or force quit left
@@ -504,13 +604,29 @@ final class AppModel {
     /// The meetings SwiftData reports as `.recording`/`.pausedRecording` — the
     /// sessions whose manifest recovery may not delete, because Resume and Stop
     /// both read it.
-    private static func meetingIDsInARecordingStatus(in modelContext: ModelContext) -> Set<UUID> {
-        guard let all = try? modelContext.fetch(FetchDescriptor<Meeting>()) else { return [] }
-        return Set(
-            all
-                .filter { $0.status == .recording || $0.status == .pausedRecording }
-                .map(\.id)
-        )
+    static func meetingIDsInARecordingStatus(in modelContext: ModelContext) -> Set<UUID> {
+        Set(meetingsInARecordingStatus(in: modelContext, excluding: []).map(\.id))
+    }
+
+    /// The meetings in `.recording`/`.pausedRecording`, minus `excludedIDs`.
+    /// Empty when the fetch fails.
+    ///
+    /// Enum-typed stored properties don't filter reliably in SwiftData
+    /// predicates, so filter in memory. `propertiesToFetch` names only the two
+    /// columns the filter reads, but this is a request the framework currently
+    /// ignores: on macOS 27.2 SwiftData was observed to select every column
+    /// regardless. It is kept because it is harmless and the results are
+    /// identical.
+    static func meetingsInARecordingStatus(
+        in modelContext: ModelContext,
+        excluding excludedIDs: Set<UUID>
+    ) -> [Meeting] {
+        var descriptor = FetchDescriptor<Meeting>()
+        descriptor.propertiesToFetch = [\.id, \.status]
+        guard let all = try? modelContext.fetch(descriptor) else { return [] }
+        return all.filter {
+            ($0.status == .recording || $0.status == .pausedRecording) && !excludedIDs.contains($0.id)
+        }
     }
 
     /// Applies `PausedRecordingRecovery` to every meeting left in a recording
@@ -522,14 +638,10 @@ final class AppModel {
         modelContext: ModelContext,
         excluding liveMeetingIDs: Set<UUID>
     ) -> [UUID: MeetingStatus] {
-        guard let all = try? modelContext.fetch(FetchDescriptor<Meeting>()) else { return [:] }
-        // Enum-typed stored properties don't filter reliably in SwiftData
-        // predicates, so filter in memory — and narrowing first matters here:
-        // `hasResumableSession` touches the filesystem, which must not happen
-        // once per completed meeting ever recorded.
-        let candidates = all.filter {
-            ($0.status == .recording || $0.status == .pausedRecording) && !liveMeetingIDs.contains($0.id)
-        }
+        // Narrowing first matters here: `hasResumableSession` touches the
+        // filesystem, which must not happen once per completed meeting ever
+        // recorded.
+        let candidates = Self.meetingsInARecordingStatus(in: modelContext, excluding: liveMeetingIDs)
         guard !candidates.isEmpty else { return [:] }
 
         var changes: [UUID: MeetingStatus] = [:]
@@ -658,9 +770,14 @@ final class AppModel {
             terminologyService: terminologyService,
             exportReporter: exportStatusCenter
         )
+        let isQueued = transcriptionService.isQueued(meeting.id)
         autoRecordNotifier.post(
             title: notificationTitle ?? "Recording stopped — \(meeting.title)",
-            body: notificationTitle == nil ? "Transcribing now." : "“\(meeting.title)” is being transcribed."
+            body: notificationTitle == nil
+                ? (isQueued ? "Queued for transcription." : "Transcribing now.")
+                : (isQueued
+                    ? "“\(meeting.title)” is queued for transcription."
+                    : "“\(meeting.title)” is being transcribed.")
         )
     }
 

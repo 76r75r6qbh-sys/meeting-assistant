@@ -5,6 +5,8 @@ import SwiftUI
 struct MeetingSummaryTab: View {
     @Bindable var meeting: Meeting
     let isSummarizing: Bool
+    /// This meeting's summary waits behind another meeting's.
+    let isWaiting: Bool
     let statusMessage: String
     let canSummarize: Bool
     let onSummarize: () -> Void
@@ -18,7 +20,12 @@ struct MeetingSummaryTab: View {
 
     @ViewBuilder
     private var summaryTab: some View {
-        if isSummarizing {
+        switch SummaryTabContent.decide(
+            isSummarizing: isSummarizing,
+            isWaiting: isWaiting,
+            hasSummary: meeting.summary.containsNonWhitespace
+        ) {
+        case .generating:
             VStack(alignment: .leading, spacing: CasaSpace.sm) {
                 HStack(spacing: CasaSpace.sm) {
                     ProgressView()
@@ -42,9 +49,19 @@ struct MeetingSummaryTab: View {
                 .accessibilityHidden(true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        } else if let summary = meeting.summary,
-                  !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let parsed = SummaryResponseParser.parse(summary)
+        case .waiting:
+            // The transcription queue's waiting row; Cancel is on the pipeline card.
+            HStack(spacing: CasaSpace.sm) {
+                Image(systemName: "clock")
+                    .foregroundStyle(Color.textSecondary)
+                Text(SummaryQueueCopy.waiting)
+                    .font(.body)
+                    .foregroundStyle(Color.textSecondary)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case .summary:
+            let parsed = SummaryResponseParser.parse(meeting.summary ?? "")
 
             VStack(alignment: .leading, spacing: CasaSpace.xl) {
                 summaryHero(parsed)
@@ -81,7 +98,7 @@ struct MeetingSummaryTab: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
+        case .empty:
             ContentUnavailableView {
                 Label("No Summary Yet", systemImage: "sparkles")
             } description: {
@@ -121,8 +138,9 @@ struct MeetingSummaryTab: View {
                 .accessibilityLabel("Copy summary")
             }
 
-            // The service runs one summary at a time and ignores a second
-            // request, so the menu is off while any meeting is summarizing.
+            // A pick while another meeting summarizes waits its turn (the
+            // tab then shows it waiting), so only this meeting's own running
+            // or waiting summary turns the menu off.
             SummaryTemplateMenu(meeting: meeting) { templateID in
                 appModel.summarizationService.summarizeInBackground(
                     meeting: meeting,
@@ -130,7 +148,11 @@ struct MeetingSummaryTab: View {
                     templateID: templateID
                 )
             }
-            .disabled(appModel.summarizationService.isSummarizing || !canSummarize)
+            .disabled(
+                appModel.summarizationService.isSummarizing(meeting.id)
+                    || appModel.summarizationService.isPending(meeting.id)
+                    || !canSummarize
+            )
 
             renderedMarkdownSummary(parsed.summary)
         }

@@ -37,6 +37,12 @@ struct SpeakersBar: View {
     @State private var suggestionNote: String?
     /// The speaker whose "Remember voice…" sheet is open.
     @State private var rememberingSpeaker: SpeakerInfo?
+    /// `meeting.speakers` and `meeting.speakerSegments` decode JSON on every
+    /// access (the segments can be over a megabyte), so they are decoded once
+    /// per change of the stored data and kept here, not decoded on every
+    /// render. Not set in `init`: a `State` initial value is evaluated on every
+    /// init, that is on every render of the parent.
+    @State private var decoded: DecodedSpeakerData?
 
     init(
         meeting: Meeting,
@@ -54,16 +60,30 @@ struct SpeakersBar: View {
         self.onSpeakersChanged = onSpeakersChanged
     }
 
+    /// The stored data the bar shows, as one value to watch.
+    private struct StoredSpeakerData: Equatable {
+        let speakersData: Data?
+        let segmentsData: Data?
+    }
+
     var body: some View {
-        let speakers = meeting.speakers
-        let percentages = SpeakerClipSelector.talkTimePercentages(meeting.speakerSegments)
+        let stored = StoredSpeakerData(speakersData: meeting.speakersData, segmentsData: meeting.speakerSegmentsData)
+        // The cached decode, unless there is none yet (the first frame) or the
+        // stored data has changed since (another meeting in this same bar, a
+        // rename, a merge): then decode now, so no frame shows stale or empty
+        // speakers, and `onChange` below keeps this decode.
+        let current = decoded.flatMap {
+            $0.isDecoded(from: stored.speakersData, segmentsData: stored.segmentsData) ? $0 : nil
+        } ?? DecodedSpeakerData(speakersData: stored.speakersData, segmentsData: stored.segmentsData)
+        let speakers = current.speakers
+        let percentages = current.talkTimePercentages
 
         VStack(alignment: .leading, spacing: CasaSpace.xs) {
             FlowLayout(spacing: CasaSpace.xs) {
                 ForEach(speakers) { speaker in
-                    chip(for: speaker, percentage: percentages[speaker.id])
+                    chip(for: speaker, percentage: percentages[speaker.id], in: current)
                 }
-                if canSuggestNames {
+                if canSuggestNames(speakers: speakers) {
                     suggestButton
                 }
             }
@@ -81,6 +101,11 @@ struct SpeakersBar: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: stored, initial: true) { _, stored in
+            decoded = current.isDecoded(from: stored.speakersData, segmentsData: stored.segmentsData)
+                ? current
+                : DecodedSpeakerData(speakersData: stored.speakersData, segmentsData: stored.segmentsData)
+        }
         .task(id: meeting.id) {
             record = store.load(meeting.id)
             unavailableClips = []
@@ -119,8 +144,8 @@ struct SpeakersBar: View {
     // MARK: - Chip
 
     @ViewBuilder
-    private func chip(for speaker: SpeakerInfo, percentage: Int?) -> some View {
-        let suggestions = suggestions(for: speaker.id)
+    private func chip(for speaker: SpeakerInfo, percentage: Int?, in data: DecodedSpeakerData) -> some View {
+        let suggestions = suggestions(for: speaker)
         HStack(spacing: CasaSpace.xs) {
             Button {
                 renamingSpeakerID = speaker.id
@@ -150,8 +175,8 @@ struct SpeakersBar: View {
             .popover(isPresented: renameBinding(for: speaker.id), arrowEdge: .bottom) {
                 SpeakerRenamePopover(
                     speaker: speaker,
-                    participants: availableParticipants(for: speaker),
-                    namesInUse: meeting.speakers
+                    participants: availableParticipants(for: speaker, speakers: data.speakers),
+                    namesInUse: data.speakers
                         .filter { $0.id != speaker.id && !$0.nameConfirmed && !$0.isUser }
                         .map(\.displayName),
                     suggestions: suggestions,
@@ -169,20 +194,20 @@ struct SpeakersBar: View {
                     .accessibilityLabel("\(percentage) percent of talk time")
             }
 
-            clipButton(for: speaker)
+            clipButton(for: speaker, in: data)
         }
         .padding(.horizontal, CasaSpace.sm)
         .padding(.vertical, CasaSpace.xxs + 1)
         .background(Color.backgroundTertiary, in: Capsule())
         .contextMenu {
-            if canRememberVoice(of: speaker) {
+            if canRememberVoice(of: speaker, in: data) {
                 Button("Remember voice\u{2026}") { rememberingSpeaker = speaker }
             }
         }
     }
 
     @ViewBuilder
-    private func clipButton(for speaker: SpeakerInfo) -> some View {
+    private func clipButton(for speaker: SpeakerInfo, in data: DecodedSpeakerData) -> some View {
         if unavailableClips.contains(speaker.id) {
             Image(systemName: "speaker.slash")
                 .font(.system(size: 10))
@@ -191,7 +216,9 @@ struct SpeakersBar: View {
                 .accessibilityLabel("Sample unavailable")
         } else if let clip = SpeakerClipSelector.clip(
             for: speaker.id,
-            meeting: meeting,
+            speakers: data.speakers,
+            segments: data.segments,
+            tracks: SpeakerClipSelector.Tracks(meeting: meeting),
             sourceOverrides: record?.segmentSources ?? [:]
         ) {
             let isPlaying = player.isPlaying && player.playingURL == clip.url && playingSpeakerID == speaker.id
@@ -245,8 +272,8 @@ struct SpeakersBar: View {
     }
 
     /// Whether "Suggest names" has something to work on.
-    private var canSuggestNames: Bool {
-        !SpeakerNameProposer.candidates(meeting.speakers).isEmpty
+    private func canSuggestNames(speakers: [SpeakerInfo]) -> Bool {
+        !SpeakerNameProposer.candidates(speakers).isEmpty
             && !(meeting.transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -284,13 +311,15 @@ struct SpeakersBar: View {
 
     /// Voice profiles are on, the speaker has a confirmed name, its track is
     /// still on disk, and the diarizer can run here.
-    private func canRememberVoice(of speaker: SpeakerInfo) -> Bool {
+    private func canRememberVoice(of speaker: SpeakerInfo, in data: DecodedSpeakerData) -> Bool {
         voiceProfilesEnabled
             && speaker.nameConfirmed
             && diarizer.isAvailable
             && SpeakerClipSelector.voiceSample(
                 for: speaker.id,
-                meeting: meeting,
+                speakers: data.speakers,
+                segments: data.segments,
+                tracks: SpeakerClipSelector.Tracks(meeting: meeting),
                 sourceOverrides: record?.segmentSources ?? [:]
             ) != nil
     }
@@ -350,17 +379,18 @@ struct SpeakersBar: View {
 
     // MARK: - Helpers
 
-    private func suggestions(for speakerID: String) -> [SpeakerNameSuggestion] {
-        guard let speaker = meeting.speakers.first(where: { $0.id == speakerID }), !speaker.nameConfirmed else { return [] }
+    /// `speaker` is one of the decoded speakers this render shows.
+    private func suggestions(for speaker: SpeakerInfo) -> [SpeakerNameSuggestion] {
+        guard !speaker.nameConfirmed else { return [] }
         // Voice matches are biometric results: hidden while the feature is off.
         return record?.suggestions.filter {
-            $0.speakerID == speakerID && ($0.source != .voiceProfile || voiceProfilesEnabled)
+            $0.speakerID == speaker.id && ($0.source != .voiceProfile || voiceProfilesEnabled)
         } ?? []
     }
 
     /// Participants not already the name of another speaker.
-    private func availableParticipants(for speaker: SpeakerInfo) -> [String] {
-        let taken = Set(meeting.speakers.filter { $0.id != speaker.id }.map { $0.displayName.lowercased() })
+    private func availableParticipants(for speaker: SpeakerInfo, speakers: [SpeakerInfo]) -> [String] {
+        let taken = Set(speakers.filter { $0.id != speaker.id }.map { $0.displayName.lowercased() })
         return meeting.participants.filter { !taken.contains(SpeakerRenamer.sanitize($0).lowercased()) }
     }
 

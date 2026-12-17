@@ -80,4 +80,25 @@ final class MicrophoneCaptureUnitTests: XCTestCase {
 
         XCTAssertEqual(restarts, 0)
     }
+
+    // MARK: - Input format validation
+
+    /// During a Bluetooth profile switch, an unplug or right after wake the
+    /// input node can report 0 Hz or no channels. Handed to `connect` /
+    /// `installTap`, that raises an Objective-C exception Swift cannot catch.
+    func testZeroSampleRateIsNotUsable() {
+        XCTAssertFalse(MicrophoneCaptureUnit.isUsableInputFormat(sampleRate: 0, channelCount: 1))
+    }
+
+    func testZeroChannelsIsNotUsable() {
+        XCTAssertFalse(MicrophoneCaptureUnit.isUsableInputFormat(sampleRate: 48_000, channelCount: 0))
+    }
+
+    func testFortyEightKilohertzMonoIsUsable() {
+        XCTAssertTrue(MicrophoneCaptureUnit.isUsableInputFormat(sampleRate: 48_000, channelCount: 1))
+    }
+
+    func testSixteenKilohertzStereoIsUsable() {
+        XCTAssertTrue(MicrophoneCaptureUnit.isUsableInputFormat(sampleRate: 16_000, channelCount: 2))
+    }
 }

@@ -151,9 +151,15 @@ final class RecordingInterruptionCoordinator {
     /// stopped strands a finished recording as unresumable.
     private var interruptGeneration = 0
     /// An auto-resume that threw, kept until the next unlock gets to retry it
-    /// once. Cleared by `clearInterruptionBookkeeping`, so a Stop, a Discard or
-    /// a rebind takes the retry with it.
+    /// once; or a `.streamFailure` pause that landed while the session was
+    /// locked, which the next unlock attempts to resume once. Cleared by
+    /// `clearInterruptionBookkeeping`, so a Stop, a Discard or a rebind takes
+    /// the retry with it.
     private var pendingResumeRetry: PendingResumeRetry?
+    /// The session lock as last reported by the monitor's lock-changed
+    /// callback. The monitor reports transitions only, so before the first one
+    /// this reads "not locked", which is the behaviour from before it existed.
+    private var isSessionLocked = false
 
     private struct PendingResumeRetry {
         let meetingID: UUID
@@ -332,7 +338,34 @@ final class RecordingInterruptionCoordinator {
             self.pausedMeetingID = interruptedMeetingID
             self.save()
             notifier?.post(title: "Recording paused", body: self.bodyForPause(reason, outcome: outcome))
+            self.armUnlockResumeIfStreamFailedWhileLocked(
+                reason: reason,
+                meetingID: interruptedMeetingID,
+                pausedAt: event.at
+            )
         }
+    }
+
+    /// A stream failure behind the lock screen is not the user stopping the
+    /// capture: with the display off, ScreenCaptureKit has nothing to capture
+    /// system audio from ("no displays or windows found"). Arm the unlock retry
+    /// so the unlock that says the user is back attempts the resume, under the
+    /// deadline that path already applies. Unlocked, a stream failure keeps
+    /// its no-auto-resume rule: that is what stopping the capture from the
+    /// system UI looks like.
+    private func armUnlockResumeIfStreamFailedWhileLocked(
+        reason: RecordingInterruptionReason,
+        meetingID: UUID,
+        pausedAt: Date
+    ) {
+        guard case .streamFailure = reason, isSessionLocked else { return }
+        pendingResumeRetry = PendingResumeRetry(meetingID: meetingID, reason: reason, pausedAt: pausedAt)
+        Log.recording.notice(
+            """
+            Stream failure paused meeting \(meetingID.uuidString, privacy: .public) while the \
+            session is locked; the next unlock will attempt the resume once
+            """
+        )
     }
 
     private func handleEnd(_ event: RecordingInterruptionEvent) {
@@ -445,8 +478,10 @@ final class RecordingInterruptionCoordinator {
 
     /// The session locking or unlocking. A lock never pauses — the recording's
     /// power assertion keeps capture alive behind the lock screen — so the only
-    /// interesting edge is the unlock, which retries a failed auto-resume once.
+    /// interesting edge is the unlock, which retries a failed auto-resume once,
+    /// or attempts the resume of a stream failure that landed while locked.
     private func handleSessionLockChanged(_ locked: Bool) {
+        isSessionLocked = locked
         // The monitor already logs the lock itself; nothing to add unless the
         // unlock has a retry to make.
         guard !locked else { return }

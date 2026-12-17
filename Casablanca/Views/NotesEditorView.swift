@@ -43,8 +43,7 @@ struct NotesEditorView: View {
                 if presentation.showsExpandedRecordingChrome && !presentation.isFocusModeActive {
                     RecordingStatusBar(
                         presentation: presentation,
-                        autoPause: autoPauseIndicatorPresentation,
-                        elapsed: formattedElapsed,
+                        interruptionCoordinator: interruptionCoordinator,
                         recordingService: recordingService,
                         isPreparing: recordingService.isPreparing,
                         isFinalizing: isFinalizingRecording,
@@ -74,7 +73,7 @@ struct NotesEditorView: View {
             if presentation.showsFocusRecordingPill {
                 FocusRecordingPill(
                     presentation: presentation,
-                    elapsed: formattedElapsed,
+                    recordingService: recordingService,
                     isRecordingState: isRecordingState,
                     isPreparing: recordingService.isPreparing,
                     isFinalizing: isFinalizingRecording,
@@ -235,14 +234,6 @@ struct NotesEditorView: View {
             isPreparing: recordingService.isPreparing,
             isFinalizing: isFinalizingRecording,
             prefersRecordingFocusMode: recordingWorkspaceFocusMode
-        )
-    }
-
-    private var autoPauseIndicatorPresentation: AutoPauseIndicatorPresentation? {
-        guard let interruptionCoordinator else { return nil }
-        return AutoPauseIndicatorPresentation(
-            records: interruptionCoordinator.recentEvents.suffix(5).map { $0 },
-            referenceDate: Date()
         )
     }
 
@@ -447,18 +438,6 @@ struct NotesEditorView: View {
             meeting.status = .pausedRecording
             save()
         }
-    }
-
-    private var formattedElapsed: String {
-        let totalSeconds = max(Int(recordingService.elapsedTime.rounded()), 0)
-        let hours = totalSeconds / 3600
-        let minutes = (totalSeconds % 3600) / 60
-        let seconds = totalSeconds % 60
-
-        if hours > 0 {
-            return String(format: "%02d:%02d:%02d", hours, minutes, seconds)
-        }
-        return String(format: "%02d:%02d", minutes, seconds)
     }
 
     private var recordingErrorBinding: Binding<Bool> {

@@ -18,6 +18,8 @@ struct TerminologyCorrectionContext: Equatable {
 /// 2. terminology: the deterministic pass per segment, then the render, then
 ///    the provider pass, which must keep every speaker prefix,
 /// 3. the transcript, segments and speakers onto the meeting, `.completed`, saved,
+///    and the automatic summary requested (when `AutomaticSummaryTrigger` says
+///    so; it runs on its own and is never awaited),
 /// 4. the local transcript file,
 /// 5. the automatic export,
 /// 6. **then** the AAC re-encode of the recording,
@@ -53,6 +55,9 @@ struct PostTranscriptionPipeline {
     typealias Exporter = @MainActor (Meeting) async -> Void
     typealias Compressor = @MainActor (URL) async throws -> URL
     typealias TrackCompressor = Compressor
+    /// Asks for the automatic summary of a completed meeting and returns at
+    /// once: the summary runs (or waits its turn) in its own service-owned task.
+    typealias SummaryRequester = @MainActor (Meeting, ModelContext) -> Void
 
     private let analyzeSpeakers: SpeakerAnalyzer
     private let suggestSpeakerNames: SpeakerNameSuggester
@@ -61,11 +66,12 @@ struct PostTranscriptionPipeline {
     private let export: Exporter
     private let compress: Compressor
     private let compressTrack: TrackCompressor
+    private let requestSummary: SummaryRequester
     private let defaults: UserDefaults
 
-    /// `analyzeSpeakers` defaults to "no labels" and `compressTrack` to
-    /// `compress`, so a caller that does not care about speakers keeps today's
-    /// behaviour.
+    /// `analyzeSpeakers` defaults to "no labels", `compressTrack` to
+    /// `compress` and `requestSummary` to nothing, so a caller that does not
+    /// care about speakers or summaries keeps today's behaviour.
     init(
         analyzeSpeakers: @escaping SpeakerAnalyzer = { _, _ in .skipped },
         suggestSpeakerNames: @escaping SpeakerNameSuggester = { _ in nil },
@@ -74,6 +80,7 @@ struct PostTranscriptionPipeline {
         export: @escaping Exporter,
         compress: @escaping Compressor,
         compressTrack: TrackCompressor? = nil,
+        requestSummary: @escaping SummaryRequester = { _, _ in },
         defaults: UserDefaults = .standard
     ) {
         self.analyzeSpeakers = analyzeSpeakers
@@ -83,6 +90,7 @@ struct PostTranscriptionPipeline {
         self.export = export
         self.compress = compress
         self.compressTrack = compressTrack ?? compress
+        self.requestSummary = requestSummary
         self.defaults = defaults
     }
 
@@ -92,7 +100,8 @@ struct PostTranscriptionPipeline {
         terminologyService: TerminologyService,
         exportReporter: ExportStatusCenter?,
         defaults: UserDefaults = .standard,
-        speakerStatus: @escaping @MainActor (String) -> Void = { _ in }
+        speakerStatus: @escaping @MainActor (String) -> Void = { _ in },
+        requestSummary: @escaping SummaryRequester = { _, _ in }
     ) -> PostTranscriptionPipeline {
         PostTranscriptionPipeline(
             analyzeSpeakers: SpeakerAnalysis.live(defaults: defaults, status: speakerStatus),
@@ -120,6 +129,7 @@ struct PostTranscriptionPipeline {
             compress: { wavURL in
                 try await RecordingCompressor.compress(wavURL: wavURL)
             },
+            requestSummary: requestSummary,
             defaults: defaults
         )
     }
@@ -178,6 +188,7 @@ struct PostTranscriptionPipeline {
         save(modelContext)
         // After the save, never awaited: the LLM must not hold up anything below.
         if analysis != nil { _ = suggestSpeakerNames(meeting) }
+        requestAutomaticSummaryIfNeeded(meeting, modelContext: modelContext)
 
         let saveAndExportStart = ContinuousClock.now
         _ = try? saveTranscript(meeting, result)
@@ -194,6 +205,22 @@ struct PostTranscriptionPipeline {
     }
 
     // MARK: - Steps
+
+    /// The automatic summary, by the same rule and preference the detail view
+    /// uses, so a meeting transcribed in the background is summarized without
+    /// being opened. A meeting that already has a summary (a re-transcription)
+    /// keeps it. Returns at once: nothing below, and no queued transcription,
+    /// waits for the summary.
+    private func requestAutomaticSummaryIfNeeded(_ meeting: Meeting, modelContext: ModelContext) {
+        guard AutomaticSummaryTrigger.shouldTrigger(
+            meetingID: meeting.id,
+            alreadyTriggeredFor: nil,
+            isEnabled: defaults.bool(forKey: AppPreferenceKey.autoSummarizeAfterTranscription),
+            transcript: meeting.transcript,
+            summary: meeting.summary
+        ) else { return }
+        requestSummary(meeting, modelContext)
+    }
 
     /// The transcript to store, with the segments behind it.
     private struct Labelled {

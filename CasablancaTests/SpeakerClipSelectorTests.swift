@@ -161,6 +161,60 @@ final class SpeakerClipSelectorTests: XCTestCase {
         )
     }
 
+    // MARK: - Pre-decoded arrays
+
+    /// The speakers bar decodes the meeting's speakers and segments once and
+    /// hands the arrays in; the answers must be the ones the meeting gives.
+    func testPreDecodedArraysGiveTheMeetingsAnswers() throws {
+        let merged = segment(0, 20, "S1")
+        let meeting = makeMeeting(segments: [
+            merged,
+            segment(25, 26, "S1"),
+            segment(30, 33, "S1"),
+            segment(40, 52, "me"),
+            segment(60, 61.5, "S2"),
+            segment(70, 71, nil),
+        ])
+        let speakers = meeting.speakers
+        let segments = meeting.speakerSegments
+        let tracks = SpeakerClipSelector.Tracks(meeting: meeting)
+        let overrideSets: [[String: SpeakerSource]] = [[:], [SpeakerClipSelector.segmentKey(merged): .microphone]]
+
+        func assertSameAnswers(_ message: String) {
+            for overrides in overrideSets {
+                for id in ["me", "S1", "S2", "S9"] {
+                    XCTAssertEqual(
+                        SpeakerClipSelector.clip(
+                            for: id, speakers: speakers, segments: segments, tracks: tracks, sourceOverrides: overrides
+                        ),
+                        SpeakerClipSelector.clip(for: id, meeting: meeting, sourceOverrides: overrides),
+                        "clip for \(id), \(message)"
+                    )
+                    let fromArrays = SpeakerClipSelector.voiceSample(
+                        for: id, speakers: speakers, segments: segments, tracks: tracks, sourceOverrides: overrides
+                    )
+                    let fromMeeting = SpeakerClipSelector.voiceSample(for: id, meeting: meeting, sourceOverrides: overrides)
+                    XCTAssertEqual(fromArrays?.url, fromMeeting?.url, "voice sample url for \(id), \(message)")
+                    XCTAssertEqual(fromArrays?.ranges, fromMeeting?.ranges, "voice sample ranges for \(id), \(message)")
+                }
+            }
+        }
+
+        assertSameAnswers("both tracks on disk")
+        XCTAssertNotNil(SpeakerClipSelector.clip(for: "S1", speakers: speakers, segments: segments, tracks: tracks))
+
+        try FileManager.default.removeItem(at: systemURL)
+        assertSameAnswers("system track gone")
+        XCTAssertNil(SpeakerClipSelector.clip(for: "S1", speakers: speakers, segments: segments, tracks: tracks))
+    }
+
+    func testTracksReadTheMeetingsTrackPaths() {
+        let meeting = makeMeeting(segments: [])
+        let tracks = SpeakerClipSelector.Tracks(meeting: meeting)
+        XCTAssertEqual(tracks.micPath, micURL.path)
+        XCTAssertEqual(tracks.systemPath, systemURL.path)
+    }
+
     func testTalkTimePercentagesAddUpTo100() {
         // Three equal speakers: 33.33 % each would round to 99.
         let thirds = SpeakerClipSelector.talkTimePercentages([

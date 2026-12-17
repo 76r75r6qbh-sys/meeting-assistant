@@ -201,6 +201,10 @@ sent to Whisper as previous-text prompt tokens (`DecodingOptions.promptTokens`):
 `whisperPromptTerms` (default on) A/Bs it; the summary line reports `promptTerms=` and
 `promptTokens=<n>`, and the benchmark JSON now records the options the run actually used.
 
+> Superseded on 2026-12-17: the 223-token figure rested on a 448-token context, WhisperKit's
+> is 224 per window, and the prompt was measured to remove 30 to 45 % of the words. The key
+> is now **off by default**; see "Model and prompt measurements, 2026-12-17" below.
+
 Whisper can echo a prompt on a window with no speech. A segment is dropped from the live
 list, the final segments and the full text (always checked on the cleaned text) when its
 normalised text (lowercase, letters and digits only) equals the joined prompt or is a
@@ -267,6 +271,66 @@ unprompted Whisper transcript) cannot show it.
 | prompt NO (chosen model) | 2 | TODO(measure) | TODO(measure) | TODO(measure) |
 | prompt YES (chosen model) | 1 | TODO(measure) | TODO(measure) | TODO(measure) |
 | prompt YES (chosen model) | 2 | TODO(measure) | TODO(measure) | TODO(measure) |
+
+## Model and prompt measurements, 2026-12-17
+
+Measured on the 44-minute benchmark file (2650 s) with the installed 0.23.1 Release build,
+one run per variant, all other keys at their defaults (16 workers, 5 fallbacks, VAD
+chunking, word timestamps on). The runs overlapped test runs on the same machine, so the
+times are indicative; the word counts and token counts are not affected by that. The table
+above still asks for two quiet runs per variant.
+
+| Model | Prompt | transcribeWall s | speed × | fallback windows | tokens / window | words | vs reference % |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| large-v3 | NO | 669 | 3.96 | 1 / 126 | 108.7 | 8256 | 10.34 |
+| large-v3 | YES (223 tokens) | 1513 | 1.75 | 3 / 124 | 190.4 | 4537 | 49.20 |
+| medium | NO | 540 | 4.91 | 4 / 147 | 96.3 | 8064 | 26.82 |
+| medium | YES (223 tokens) | 585 | 4.53 | 8 / 124 | 203.3 | 5735 | 43.17 |
+| large-v3-v20240930_turbo | NO | 154 | 17.2 | 29 / 126 | 146.7 | 7488 | 26.15 |
+| large-v3-v20240930_turbo | YES (223 tokens) | 69 | 38.4 | n/a | 38.8 | 42 | 99.60 |
+
+**The terminology prompt removes a large part of the transcript**: about 45 % of the words
+on large-v3, 30 % on medium, and nearly all of them on turbo.
+
+Cause, read in the pinned WhisperKit source: `Constants.maxTokenContext` is `448 / 2`
+= 224 (`Models.swift`), and the decode loop runs `for tokenIndex in
+prefilledIndex..<min(sampleLength, maxTokenContext - 1)` with the prompt tokens forced
+inside that same loop (`TextDecoder.swift`). The prompt is trimmed to its **last**
+`maxTokenContext / 2 - 1` = 111 tokens. So a window has 223 positions in total, the prompt
+and the start-of-transcript sequence take about 116 of them, and about 107 are left for the
+transcript, while an unprompted window of this file needs 109 on average. Roughly half of
+the windows run out of positions. The window count stays the same (124 against 126), so the
+remainder of a cut-off window is not decoded in an extra window; the word counts show it is
+missing.
+`WhisperPromptBuilder.maxPromptTokens = 223` assumes a 448-token context; half of that
+prompt never reaches the model (the first half of the term list).
+
+**A capped prompt still costs words.** The prompt limit became a hidden key
+(`whisperPromptTokenLimit`, clamped to 1–111, default 48) and was measured once on large-v3
+with a Debug build of that change:
+
+| Model | Prompt limit | tokens sent | transcribeWall s | fallback windows | words | vs reference % | vs the unprompted run % |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| large-v3 | none (prompt off) | 0 | 669 | 1 / 126 | 8256 | 10.34 | n/a |
+| large-v3 | 48 | 47 | 952 (Debug) | 3 / 126 | 6462 | 28.39 | 26.13 |
+| large-v3 | 223 (111 reach the model) | 111 | 1513 | 3 / 124 | 4537 | 49.20 | n/a |
+
+A 47-token prompt leaves about 170 positions for the transcript and still removes about
+22 % of the words. From 0 to 47 to 111 prompt tokens the loss grows roughly in proportion,
+about 35 to 40 words per prompt token on this file, so no limit that carries a useful term
+list keeps the transcript whole. Whether all of that is the position budget (dense windows)
+or partly the model following a comma-separated list as "previous text" was not separated.
+
+**Decision: `whisperPromptTerms` is off by default.** The terminology pass after
+transcription still corrects spellings. `-whisperPromptTerms YES` with
+`-whisperPromptTokenLimit <n>` remains available for measuring; a default should only come
+back with a run that shows the word count of the unprompted transcript.
+
+On the model gate: the reference is an unprompted large-v3-era transcript, so "vs reference"
+favours large-v3. Turbo and medium both sit about 26 % from it, which says they differ from
+large-v3, not which of them is closer to what was said; that needs a human-checked
+reference. Read literally, turbo fails the gate above (26.15 % against 10.34 % + 1 point),
+so `newInstallDefault` stays `openai_whisper-large-v3`.
 
 ## Reproducing
 

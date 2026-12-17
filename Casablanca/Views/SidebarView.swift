@@ -193,7 +193,10 @@ struct SidebarView: View {
         SidebarPipelineIndicator.presentation(
             meetingID: meeting.id,
             status: meeting.status,
-            isTranscribing: appModel.transcriptionService.isTranscribing,
+            // A queued meeting is `.processing` with nothing running for it yet;
+            // it counts as in progress, not as the stale-transcription error.
+            isTranscribing: appModel.transcriptionService.transcribingMeetingID == meeting.id
+                || appModel.transcriptionService.isQueued(meeting.id),
             summarizingMeetingID: appModel.summarizationService.summarizingMeetingID,
             summarizationPhase: appModel.summarizationService.phase,
             summarizationStartedAt: appModel.summarizationService.summarizationStartedAt,

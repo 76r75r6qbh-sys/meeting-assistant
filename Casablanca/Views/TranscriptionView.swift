@@ -16,7 +16,11 @@ struct TranscriptionView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            progressHeader
+            if let waitingMessage {
+                waitingHeader(waitingMessage)
+            } else {
+                progressHeader
+            }
             Divider()
             segmentsList
         }
@@ -24,10 +28,10 @@ struct TranscriptionView: View {
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Cancel") {
-                    transcriptionService.cancel()
+                    transcriptionService.cancel(meetingID: meeting.id)
                     onCancel()
                 }
-                .disabled(!transcriptionService.isTranscribing)
+                .disabled(!isTranscribingThisMeeting && !transcriptionService.isQueued(meeting.id))
             }
         }
         // The run belongs to the service, so this only asks for it: a re-appearing
@@ -44,17 +48,17 @@ struct TranscriptionView: View {
         }
         .alert("Transcription Error", isPresented: errorBinding) {
             Button("Retry") {
-                transcriptionService.clearError()
+                transcriptionService.clearError(for: meeting.id)
                 startTranscription()
             }
             Button("Skip Transcription", role: .cancel) {
-                transcriptionService.clearError()
+                transcriptionService.clearError(for: meeting.id)
                 meeting.status = .completed
                 save()
                 onComplete()
             }
         } message: {
-            Text(transcriptionService.lastError?.localizedDescription ?? "An unknown error occurred.")
+            Text(transcriptionService.error(for: meeting.id)?.localizedDescription ?? "An unknown error occurred.")
         }
     }
 
@@ -62,7 +66,7 @@ struct TranscriptionView: View {
         VStack(alignment: .leading, spacing: CasaSpace.md) {
             HStack {
                 HStack(spacing: CasaSpace.sm) {
-                    if transcriptionService.isTranscribing {
+                    if isTranscribingThisMeeting {
                         ProgressView()
                             .controlSize(.small)
                     } else {
@@ -71,26 +75,26 @@ struct TranscriptionView: View {
                             .transition(.scale.combined(with: .opacity))
                     }
 
-                    Text(transcriptionService.statusMessage.isEmpty ? "Preparing\u{2026}" : transcriptionService.statusMessage)
+                    Text(liveStatusMessage.isEmpty ? "Preparing\u{2026}" : liveStatusMessage)
                         .font(.headline)
                         .foregroundStyle(Color.textPrimary)
                         .contentTransition(.opacity)
                 }
-                .animation(reduceMotion ? nil : CasaAnimation.standard, value: transcriptionService.isTranscribing)
+                .animation(reduceMotion ? nil : CasaAnimation.standard, value: isTranscribingThisMeeting)
 
                 Spacer()
 
-                Text("\(Int(transcriptionService.progress * 100))%")
+                Text("\(Int(liveProgress * 100))%")
                     .font(.body)
                     .monospacedDigit()
                     .foregroundStyle(Color.textSecondary)
             }
 
-            ProgressView(value: transcriptionService.progress, total: 1.0)
+            ProgressView(value: liveProgress, total: 1.0)
                 .tint(Color.accentSecondary)
 
-            if !transcriptionService.currentSegments.isEmpty {
-                Text("\(transcriptionService.currentSegments.count) segments transcribed")
+            if !liveSegments.isEmpty {
+                Text("\(liveSegments.count) segments transcribed")
                     .font(.caption)
                     .foregroundStyle(Color.textTertiary)
             }
@@ -108,7 +112,7 @@ struct TranscriptionView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: CasaSpace.sm) {
-                    ForEach(transcriptionService.currentSegments) { segment in
+                    ForEach(liveSegments) { segment in
                         HStack(alignment: .top, spacing: CasaSpace.sm) {
                             Text(segment.formattedTimestamp)
                                 .font(.caption)
@@ -126,9 +130,9 @@ struct TranscriptionView: View {
                 }
                 .padding(CasaSpace.xl)
             }
-            .onChange(of: transcriptionService.currentSegments.count) {
+            .onChange(of: liveSegments.count) {
                 // Auto-scroll to latest segment
-                if let last = transcriptionService.currentSegments.last {
+                if let last = liveSegments.last {
                     withAnimation(CasaAnimation.standard) {
                         proxy.scrollTo(last.id, anchor: .bottom)
                     }
@@ -137,10 +141,48 @@ struct TranscriptionView: View {
         }
     }
 
+    /// The service is app-wide; only this meeting's own run is shown here.
+    private var isThisMeetingsRun: Bool {
+        transcriptionService.transcribingMeetingID == meeting.id
+    }
+
+    private var isTranscribingThisMeeting: Bool {
+        transcriptionService.isTranscribing && isThisMeetingsRun
+    }
+
+    private var liveSegments: [TranscriptSegment] {
+        isThisMeetingsRun ? transcriptionService.currentSegments : []
+    }
+
+    private var liveProgress: Double {
+        isThisMeetingsRun ? transcriptionService.progress : 0
+    }
+
+    private var liveStatusMessage: String {
+        isThisMeetingsRun ? transcriptionService.statusMessage : ""
+    }
+
+    /// Non-nil while this meeting waits for another meeting's transcription.
+    private var waitingMessage: String? {
+        TranscriptionQueueCopy.waitingMessage(for: meeting.id, in: transcriptionService.queuedMeetingIDs)
+    }
+
+    private func waitingHeader(_ message: String) -> some View {
+        HStack(spacing: CasaSpace.sm) {
+            Image(systemName: "clock")
+                .foregroundStyle(Color.textSecondary)
+            Text(message)
+                .font(.headline)
+                .foregroundStyle(Color.textPrimary)
+            Spacer()
+        }
+        .padding(CasaSpace.xl)
+    }
+
     private var errorBinding: Binding<Bool> {
         Binding(
-            get: { transcriptionService.lastError != nil },
-            set: { if !$0 { transcriptionService.clearError() } }
+            get: { transcriptionService.error(for: meeting.id) != nil },
+            set: { if !$0 { transcriptionService.clearError(for: meeting.id) } }
         )
     }
 

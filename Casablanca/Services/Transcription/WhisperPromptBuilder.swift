@@ -6,14 +6,44 @@ import Foundation
 /// Whisper conditions each window on "previous text" tokens (`<|startofprev|>`
 /// … ). Feeding it the canonical spellings ("Lorem, IpS, Zenith") biases the
 /// decoder towards them at the source, before the dictionary pass ever runs.
-/// The cost is Whisper's well-known prompt hallucination: on a window with no
-/// speech it may emit the prompt itself as the transcript. `isPromptEcho`
-/// catches those segments so they can be dropped.
+///
+/// Off by default (`TranscriptionOptionsBuilder.Key.promptTerms`), because it
+/// is not free. The prompt takes token positions the transcript needs (see
+/// `windowTokenBudget`), and even a 47-token prompt was measured to remove
+/// about 22 % of a meeting's words. There is also Whisper's well-known prompt
+/// hallucination: on a window with no speech it may emit the prompt itself as
+/// the transcript. `isPromptEcho` catches those segments so they can be dropped.
 enum WhisperPromptBuilder {
-    /// Whisper's text context is 448 tokens and WhisperKit keeps at most
-    /// `n_text_ctx / 2 − 1` of a prompt (`TextDecoder.prepareDecoderInputs`),
-    /// which also satisfies the spec's ≤ 224.
-    static let maxPromptTokens = 223
+    /// Positions one 30-second window has for the prompt, the
+    /// start-of-transcript tokens and the transcript together.
+    ///
+    /// WhisperKit does not use Whisper's full 448-token text context: in
+    /// `Core/Models.swift`, `Constants.maxTokenContext = Int(448 / 2)` = 224,
+    /// and the main loop of `TextDecoder.decodeText` (`Core/TextDecoder.swift`)
+    /// runs `for tokenIndex in prefilledIndex..<loopCount` with
+    /// `loopCount = min(options.sampleLength, Constants.maxTokenContext - 1)`.
+    /// The prompt tokens are forced inside that same loop
+    /// (`tokenIndex < initialPromptIndex`), so every prompt token is one
+    /// position fewer for the transcript. Re-check after a WhisperKit bump.
+    static let windowTokenBudget = 223
+
+    /// The most prompt tokens WhisperKit keeps. In `Core/TextDecoder.swift`,
+    /// `prefillDecoderInputs` trims a prompt to its LAST
+    /// `(Constants.maxTokenContext / 2) - 1` = 111 tokens
+    /// (`promptTokens.suffix(maxPromptLen)`) and puts `<|startofprev|>` in
+    /// front. A longer prompt loses its beginning, which is the start of the
+    /// user's list, so the app never sends more than this. Re-check after a
+    /// WhisperKit bump.
+    static let whisperKitPromptCeiling = 111
+
+    /// The prompt limit used when the prompt is switched on
+    /// (`-whisperPromptTerms YES`) and `whisperPromptTokenLimit` does not
+    /// override it. It leaves most of `windowTokenBudget` to the transcript,
+    /// which needs about 109 tokens per window on average, but it is not a
+    /// recommended setting: on `openai_whisper-large-v3` it still cost about
+    /// 22 % of the words of a 44-minute Dutch meeting. Measured value, see
+    /// docs/transcription-benchmarks.md.
+    static let defaultPromptTokenLimit = 48
 
     /// Canonical forms in list order, deduplicated case-insensitively (the
     /// first spelling wins). Empty when terminology correction is off.
@@ -47,7 +77,7 @@ enum WhisperPromptBuilder {
         for terms: [String],
         encode: (String) -> [Int],
         specialTokenBegin: Int,
-        limit: Int = maxPromptTokens
+        limit: Int = defaultPromptTokenLimit
     ) -> [Int] {
         prompt(for: terms, encode: encode, specialTokenBegin: specialTokenBegin, limit: limit).tokens
     }
@@ -66,7 +96,7 @@ enum WhisperPromptBuilder {
         for terms: [String],
         encode: (String) -> [Int],
         specialTokenBegin: Int,
-        limit: Int = maxPromptTokens
+        limit: Int = defaultPromptTokenLimit
     ) -> Prompt {
         guard limit > 0 else { return Prompt(terms: [], tokens: []) }
         var best = Prompt(terms: [], tokens: [])
