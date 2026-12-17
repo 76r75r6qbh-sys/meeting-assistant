@@ -152,8 +152,9 @@ final class RecordingInterruptionCoordinator {
     private var interruptGeneration = 0
     /// An auto-resume that threw, kept until the next unlock gets to retry it
     /// once; or a `.streamFailure` pause that landed while the session was
-    /// locked, which the next unlock attempts to resume once. Cleared by `clearInterruptionBookkeeping`, so a Stop, a Discard or
-    /// a rebind takes the retry with it.
+    /// locked, which the next unlock attempts to resume once. Cleared by
+    /// `clearInterruptionBookkeeping`, so a Stop, a Discard or a rebind takes
+    /// the retry with it.
     private var pendingResumeRetry: PendingResumeRetry?
     /// The session lock as last reported by the monitor's lock-changed
     /// callback. The monitor reports transitions only, so before the first one

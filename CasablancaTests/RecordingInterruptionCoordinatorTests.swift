@@ -379,6 +379,84 @@ final class RecordingInterruptionCoordinatorTests: XCTestCase {
         XCTAssertEqual(env.meeting.status, .pausedRecording)
     }
 
+    /// Measured on 2026-12-16 at 09:33: locked, display off, stream failure,
+    /// and then the Mac slept. The sleep coalesces into the stream-failure
+    /// window, so it neither clears the armed retry nor resumes on wake (the
+    /// stream failure is still active); the unlock after the wake resumes once.
+    func testStreamFailureWhileLockedThenSleepAndWakeStillResumesOnceOnUnlock() async {
+        let env = makeEnv()
+        env.coordinator.bind(meeting: env.meeting)
+
+        env.fireSessionLock(true)
+        env.fireStart(Self.noDisplayFailure, atOffset: 60)
+        await env.flush()
+        XCTAssertEqual(env.meeting.status, .pausedRecording)
+
+        env.fireStart(.systemSleep, atOffset: 120)
+        await env.flush()
+        env.fireEnd(.systemSleep, atOffset: 600)
+        await env.flush()
+        XCTAssertEqual(
+            env.service.calls,
+            [.handleSystemInterrupt(Self.noDisplayFailure)],
+            "The wake must not resume while the stream failure is still active"
+        )
+
+        env.advance(by: 30)
+        env.fireSessionLock(false)
+        await env.flush()
+
+        XCTAssertEqual(env.service.calls, [.handleSystemInterrupt(Self.noDisplayFailure), .resume])
+        XCTAssertEqual(env.service.resumedMeetingIDs, [env.meeting.id])
+        XCTAssertEqual(env.meeting.status, .recording)
+    }
+
+    /// The same measured sequence, unlocked past the deadline (no scheduled
+    /// end: 30 minutes from the stream failure's pause).
+    func testStreamFailureWhileLockedThenSleepAndWakeUnlockPastTheDeadlineDoesNotResume() async {
+        let env = makeEnv()
+        env.coordinator.bind(meeting: env.meeting)
+
+        env.fireSessionLock(true)
+        env.fireStart(Self.noDisplayFailure, atOffset: 60)
+        await env.flush()
+        env.fireStart(.systemSleep, atOffset: 120)
+        await env.flush()
+        env.fireEnd(.systemSleep, atOffset: 60 + SleepResumePolicy.fallbackWindow)
+        await env.flush()
+
+        env.fireSessionLock(false)
+        await env.flush()
+
+        XCTAssertEqual(env.service.calls, [.handleSystemInterrupt(Self.noDisplayFailure)])
+        XCTAssertEqual(env.meeting.status, .pausedRecording)
+    }
+
+    /// Documents current behaviour, not a requirement: a stream failure that
+    /// arrives after a sleep already paused the recording coalesces into the
+    /// sleep's window, which it then holds open past the wake, and it was not
+    /// the reason that paused, so nothing arms the unlock retry. The unlock
+    /// does not resume. (In the app the monitor drops a stream failure while
+    /// any reason is active, so this ordering does not reach the coordinator.)
+    func testDocumentsCurrentBehaviourLockSleepThenStreamFailureDoesNotResumeOnUnlock() async {
+        let env = makeEnv()
+        env.coordinator.bind(meeting: env.meeting)
+
+        env.fireSessionLock(true)
+        env.fireStart(.systemSleep, atOffset: 60)
+        await env.flush()
+        env.fireStart(Self.noDisplayFailure, atOffset: 61)
+        await env.flush()
+        env.fireEnd(.systemSleep, atOffset: 300)
+        await env.flush()
+        env.advance(by: 30)
+        env.fireSessionLock(false)
+        await env.flush()
+
+        XCTAssertEqual(env.service.calls, [.handleSystemInterrupt(.systemSleep)])
+        XCTAssertEqual(env.meeting.status, .pausedRecording)
+    }
+
     /// After the armed resume, the notice the status bar shows reads as
     /// resumed. In the app the stream failure's `.ended` arrives from inside
     /// the resume (the monitor ends hard failures when a segment starts); the
