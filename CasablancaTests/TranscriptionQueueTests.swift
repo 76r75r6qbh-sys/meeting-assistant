@@ -98,9 +98,16 @@ final class TranscriptionQueueTests: XCTestCase {
         let fileGone = try makeMeeting(titled: "File gone", in: context)
         let next = try makeMeeting(titled: "Next", in: context)
 
-        try await assertDequeueSkips(fileGone, thenRuns: next, after: running, in: context) {
+        let service = try await assertDequeueSkips(fileGone, thenRuns: next, after: running, in: context) {
             try FileManager.default.removeItem(atPath: fileGone.recordingFileURL ?? "")
         }
+
+        // Still `.processing`: its open view needs an error to offer Retry/Skip
+        // instead of a screen waiting for a run that will never come.
+        guard case .fileNotFound = service.error(for: fileGone.id) else {
+            return XCTFail("A dropped meeting without its recording reports it, got \(String(describing: service.error(for: fileGone.id)))")
+        }
+        XCTAssertNil(service.error(for: next.id))
     }
 
     func testQueuedMeetingWhoseStatusChangedIsDroppedAndTheNextRuns() async throws {
@@ -109,10 +116,11 @@ final class TranscriptionQueueTests: XCTestCase {
         let skipped = try makeMeeting(titled: "Skipped", in: context)
         let next = try makeMeeting(titled: "Next", in: context)
 
-        try await assertDequeueSkips(skipped, thenRuns: next, after: running, in: context) {
+        let service = try await assertDequeueSkips(skipped, thenRuns: next, after: running, in: context) {
             // "Skip Transcription" elsewhere, while it waited.
             skipped.status = .completed
         }
+        XCTAssertNil(service.error(for: skipped.id), "Only a missing recording is reported; this drop is log-only")
     }
 
     func testQueuedMeetingThatWasDeletedIsDroppedAndTheNextRuns() async throws {
@@ -125,6 +133,37 @@ final class TranscriptionQueueTests: XCTestCase {
             context.delete(deleted)
             try context.save()
         }
+    }
+
+    func testEachCompletionIsObservableWhenAQueuedMeetingFollows() async throws {
+        let context = try makeInMemoryModelContext()
+        let first = try makeMeeting(titled: "First", in: context)
+        let second = try makeMeeting(titled: "Second", in: context)
+        let service = makeService()
+        service.pipelineOverrideForTesting = makeFakePipeline()
+
+        let gate = Gate()
+        let seenAtSecondStart = EventLog()
+        let names = fileNames([first: "first", second: "second"])
+        let firstID = first.id
+        service.transcribeOverrideForTesting = { [unowned service] url, _ in
+            if names[url.lastPathComponent] == "second" {
+                // Views learn that THEIR meeting is done from this property; the
+                // next queued run must not wipe it before they can see it.
+                let completed = service.lastCompletedMeetingID
+                seenAtSecondStart.append(completed == firstID ? "first" : String(describing: completed))
+            }
+            await gate.wait()
+            return makeResult(text: "hello")
+        }
+
+        start(service, first, context)
+        start(service, second, context)
+        gate.open()
+        await service.waitForBackgroundWorkForTesting()
+
+        XCTAssertEqual(seenAtSecondStart.events, ["first"], "The first completion is still visible when the second starts")
+        XCTAssertEqual(service.lastCompletedMeetingID, second.id)
     }
 
     // MARK: - Per-meeting cancel
@@ -286,6 +325,7 @@ final class TranscriptionQueueTests: XCTestCase {
 
     /// Runs `running`, queues `skipped` then `next`, applies `invalidate` while
     /// they wait, and checks that `skipped` is passed over for `next`.
+    @discardableResult
     private func assertDequeueSkips(
         _ skipped: Meeting,
         thenRuns next: Meeting,
@@ -294,7 +334,7 @@ final class TranscriptionQueueTests: XCTestCase {
         invalidate: () throws -> Void,
         file: StaticString = #filePath,
         line: UInt = #line
-    ) async throws {
+    ) async throws -> TranscriptionService {
         let service = makeService()
         service.pipelineOverrideForTesting = makeFakePipeline()
         let gate = Gate()
@@ -318,6 +358,7 @@ final class TranscriptionQueueTests: XCTestCase {
         XCTAssertEqual(decoded.events, ["running", "next"], "The invalid entry was skipped", file: file, line: line)
         XCTAssertEqual(service.lastCompletedMeetingID, nextID, file: file, line: line)
         XCTAssertEqual(service.queuedMeetingIDs, [], file: file, line: line)
+        return service
     }
 
     private func makeService() -> TranscriptionService {

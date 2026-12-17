@@ -725,7 +725,9 @@ final class AppModel {
             title: notificationTitle ?? "Recording stopped — \(meeting.title)",
             body: notificationTitle == nil
                 ? (isQueued ? "Queued for transcription." : "Transcribing now.")
-                : "“\(meeting.title)” is being transcribed."
+                : (isQueued
+                    ? "“\(meeting.title)” is queued for transcription."
+                    : "“\(meeting.title)” is being transcribed.")
         )
     }
 

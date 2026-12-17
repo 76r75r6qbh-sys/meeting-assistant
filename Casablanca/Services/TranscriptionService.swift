@@ -276,8 +276,12 @@ final class TranscriptionService {
         transcribingMeetingID = meeting.id
         errorsByMeetingID[meeting.id] = nil
         // Cleared so a re-transcription of the SAME meeting is still a change an
-        // observer can see when it finishes.
-        lastCompletedMeetingID = nil
+        // observer can see when it finishes — and ONLY then: a queued meeting
+        // starts in the same main-actor turn its predecessor completes in, and
+        // clearing it here would hide that completion from the observers.
+        if lastCompletedMeetingID == meeting.id {
+            lastCompletedMeetingID = nil
+        }
         meeting.status = .processing
         try? modelContext.save()
 
@@ -392,6 +396,11 @@ final class TranscriptionService {
                     Log.transcription.notice(
                         "dropped a queued transcription: \(reason.rawValue, privacy: .public)"
                     )
+                    if reason == .recordingMissing {
+                        // Still `.processing`: its open view shows this with
+                        // Retry/Skip instead of waiting for a run that never comes.
+                        errorsByMeetingID[meetingID] = .fileNotFound("The recording file is missing")
+                    }
                 }
                 continue
             }
