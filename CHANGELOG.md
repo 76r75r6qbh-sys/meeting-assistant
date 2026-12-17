@@ -4,7 +4,9 @@ All notable changes to Casablanca are documented here. This project follows [Sem
 
 ## [Unreleased]
 
-Recordings no longer get stuck behind another meeting, and the app does less work while you record and transcribe.
+## [0.24.0] — 2026-12-17
+
+Recordings no longer get stuck behind another meeting, transcripts are whole again, and the app does less work while you record and transcribe.
 
 ### Changed
 
@@ -16,6 +18,7 @@ Recordings no longer get stuck behind another meeting, and the app does less wor
 
 ### Fixed
 
+- **Transcripts are no longer cut short by the terminology list.** Since 0.21.0 the terminology list was also sent to Whisper as a prompt. WhisperKit gives each 30-second window 223 token positions for the prompt and the transcript together, so the prompt pushed speech out: on a 44-minute Dutch meeting 30 to 45 % of the words were missing, and with the turbo model nearly all of them. The prompt is now off by default; the terminology pass after transcription still corrects spellings. Meetings transcribed with 0.21.0 to 0.23.1 while terminology correction was on get the missing parts back with *Re-transcribe*, as long as the recording still exists.
 - **A recording paused behind the lock screen resumes when you unlock.** When the screen was locked and the display turned off, the system-audio stream failed and the recording stayed paused until you resumed it by hand. If the stream fails while the screen is locked, unlocking now resumes the recording, under the same time limit as the other automatic resumes. A stream failure while the screen is unlocked still waits for you.
 - **The auto-pause notice shows "recording resumed." within a second** of an automatic resume.
 - **Recordings left waiting at quit are picked up at the next launch.** A meeting that still has its recording and no transcript is queued again, once. The attempt is counted when its transcription actually starts, so quitting twice on a busy day no longer leaves queued recordings untranscribed.
@@ -29,6 +32,7 @@ Recordings no longer get stuck behind another meeting, and the app does less wor
 
 - **Open meetings no longer redraw on a timer.** The meeting view, the notes editor and the speakers bar used to redraw several times a second during any recording or transcription, each time trimming the transcript and decoding the speaker data again. Elapsed time now updates only in the status bar and the focus pill, live progress is read only by the meeting being transcribed, and decoded speaker data is kept until it changes.
 - **The to-do sync does less per run.** It saves once per refresh instead of once per meeting, assigns a field only when its value changed, no longer creates a folder per meeting, and skips the missing-row sweep when no note was read.
+- **Prompt settings for measuring.** The hidden keys `whisperPromptTerms` (now `NO` by default) and `whisperPromptTokenLimit` (1–111, default 48) keep the prompt available for benchmarks; `docs/transcription-benchmarks.md` has the 2026-12-17 measurements of medium, large-v3 and turbo with and without it.
 - **Timings in the log.** To-do sync, launch phases, each summary call and stopping a recording log how long they took (`log show --predicate 'subsystem == "app.casablanca"'`).
 
 ### Notes
