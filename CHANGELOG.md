@@ -4,6 +4,37 @@ All notable changes to Casablanca are documented here. This project follows [Sem
 
 ## [Unreleased]
 
+Recordings no longer get stuck behind another meeting, and the app does less work while you record and transcribe.
+
+### Changed
+
+- **Transcriptions queue up.** A recording that stops while another meeting is transcribing now waits its turn instead of being refused. The meeting shows "Waiting for another transcription to finish" with its place in the queue, and Cancel takes it out of the queue without touching the running one. Notifications say "Queued for transcription." when that is what happened.
+- **Summaries start without opening the meeting.** The summary is requested as soon as the transcript is saved, so a meeting recorded and transcribed in the background gets its summary and its export by itself. A summary that has to wait shows "Waiting for another summary to finish" and can be cancelled; Summarize, a template pick, Regenerate or Retry on a waiting meeting is no longer ignored.
+- **Errors, warnings and progress belong to their own meeting.** A failed transcription or summary shows on that meeting only, and one meeting's controls are no longer disabled because another meeting is busy.
+- **A timeout of Claude Code is not retried.** A summary step that gets no answer within 300 seconds now fails once, after 5 minutes, instead of being sent again twice (up to 15 minutes). Ollama and oMLX keep their retries.
+- **The Mac stays awake while a summary runs**, as it already did for a transcription.
+
+### Fixed
+
+- **A recording paused behind the lock screen resumes when you unlock.** When the screen was locked and the display turned off, the system-audio stream failed and the recording stayed paused until you resumed it by hand. If the stream fails while the screen is locked, unlocking now resumes the recording, under the same time limit as the other automatic resumes. A stream failure while the screen is unlocked still waits for you.
+- **The auto-pause notice shows "recording resumed." within a second** of an automatic resume.
+- **Recordings left waiting at quit are picked up at the next launch.** A meeting that still has its recording and no transcript is queued again, once. The attempt is counted when its transcription actually starts, so quitting twice on a busy day no longer leaves queued recordings untranscribed.
+- **An update no longer installs between two queued transcriptions.**
+- **A meeting deleted while it waited in the queue is not transcribed.**
+- **An unusable microphone format stops the recording cleanly.** A microphone that reports 0 Hz or no channels (seen during a Bluetooth switch) is refused before the audio engine is set up, and a start is retried.
+- The error for a missing recording reads "The recording for this meeting could not be found."
+- The log no longer contains the recording's file name, which holds the meeting title.
+
+### Performance
+
+- **Open meetings no longer redraw on a timer.** The meeting view, the notes editor and the speakers bar used to redraw several times a second during any recording or transcription, each time trimming the transcript and decoding the speaker data again. Elapsed time now updates only in the status bar and the focus pill, live progress is read only by the meeting being transcribed, and decoded speaker data is kept until it changes.
+- **The to-do sync does less per run.** It saves once per refresh instead of once per meeting, assigns a field only when its value changed, no longer creates a folder per meeting, and skips the missing-row sweep when no note was read.
+- **Timings in the log.** To-do sync, launch phases, each summary call and stopping a recording log how long they took (`log show --predicate 'subsystem == "app.casablanca"'`).
+
+### Notes
+
+- The launch sweeps, the series lookup and the to-do sync ask SwiftData for only the columns they need. On macOS 27.2 SwiftData was observed to load every column regardless, so this brings no measured gain today.
+
 ## [0.23.1] — 2026-11-19
 
 To-dos removed from a meeting note now leave the app too.
